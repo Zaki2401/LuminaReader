@@ -576,7 +576,7 @@ object BookAudioEngine {
         if (chapters.isEmpty()) error("No readable chapters were found inside this EPUB.")
 
         val id = sha256("epub|$bookTitle|${chapters.size}|${chapters.first().chunks.firstOrNull().orEmpty()}").take(16)
-        return@withContext ParsedBook(
+        return ParsedBook(
             id = id,
             title = bookTitle,
             sampleText = sampleBuilder.toString(),
@@ -632,7 +632,7 @@ object BookAudioEngine {
         }
 
         val id = sha256("pdf|$bookTitle|${chapters.size}|${chapters.first().chunks.firstOrNull().orEmpty()}").take(16)
-        return@withContext ParsedBook(
+        return ParsedBook(
             id = id,
             title = bookTitle,
             sampleText = sampleBuilder.toString(),
