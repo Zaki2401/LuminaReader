@@ -892,7 +892,7 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Close", null)
             .create()
-        dialog.show()
+        dialog?.show()
     }
 
     private fun saveBookProgress() {
