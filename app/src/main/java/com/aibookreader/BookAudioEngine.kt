@@ -6,8 +6,10 @@ import android.provider.OpenableColumns
 import android.speech.tts.Voice
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsKittenModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
@@ -16,13 +18,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
-import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.BufferedInputStream
@@ -40,24 +39,13 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
 enum class EngineMode(val id: String, val label: String) {
-    KOKORO("kokoro", "Kokoro AI"),
-    INSTANT_SYSTEM("system", "Instant Clear"),
-    QWEN_SERVER("qwen", "Qwen3 AI");
+    KOKORO("kokoro", "Offline AI"),
+    INSTANT_SYSTEM("system", "Instant Clear");
 
     companion object {
         fun fromId(id: String?): EngineMode =
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: INSTANT_SYSTEM
     }
-}
-
-data class QwenVoiceOption(
-    val speakerId: String,
-    val displayName: String,
-    val accent: String,
-    val gender: String,
-    val styleHint: String
-) {
-    val shortLabel: String get() = "$displayName ($accent $gender)"
 }
 
 enum class AccentPreference(val id: String, val label: String) {
@@ -94,7 +82,8 @@ data class VoicePack(
     val url: String,
     val isMultilingual: Boolean,
     val isFastInt8: Boolean = false,
-    val isLegacy: Boolean = false
+    val isLegacy: Boolean = false,
+    val engineType: String = "kokoro"
 )
 
 data class KokoroVoiceOption(
@@ -179,184 +168,45 @@ object BookAudioEngine {
     private var activePackId: String? = null
 
     /**
-     * Built-in Qwen3-TTS CustomVoice speakers (used via your free Google Colab / PC GPU server).
-     * Downloaded chapters are stored permanently on your phone so you can listen 100% offline anytime!
-     */
-    val qwenVoices: List<QwenVoiceOption> = listOf(
-        QwenVoiceOption("Ryan", "Ryan", "English", "Male", "Dynamic storyteller with strong rhythm"),
-        QwenVoiceOption("Aiden", "Aiden", "American", "Male", "Warm, sunny American narrator"),
-        QwenVoiceOption("Serena", "Serena", "Multilingual", "Female", "Warm, gentle & soothing narrator"),
-        QwenVoiceOption("Vivian", "Vivian", "Multilingual", "Female", "Bright, confident & expressive"),
-        QwenVoiceOption("Eric", "Eric", "Multilingual", "Male", "Lively, clear & engaging"),
-        QwenVoiceOption("Dylan", "Dylan", "Multilingual", "Male", "Clear, natural & youthful"),
-        QwenVoiceOption("Uncle_Fu", "Uncle Fu", "Multilingual", "Male", "Deep, mellow, seasoned storyteller"),
-        QwenVoiceOption("Ono_Anna", "Anna", "Multilingual", "Female", "Light, playful & warm"),
-        QwenVoiceOption("Sohee", "Sohee", "Multilingual", "Female", "Rich, warm emotional delivery")
-    )
-
-    fun qwenSpeakerForGenre(profile: VoiceProfile): String = when (profile.genre) {
-        "Fantasy" -> "Ryan"
-        "Sci-Fi" -> "Aiden"
-        "Thriller / Mystery" -> "Uncle_Fu"
-        "Horror" -> "Uncle_Fu"
-        "Romance" -> "Serena"
-        "Non-Fiction / Self-Help" -> "Aiden"
-        "Biography / History" -> "Ryan"
-        "Children's" -> "Vivian"
-        else -> "Serena"
-    }
-
-    fun qwenInstructForGenre(profile: VoiceProfile): String = when (profile.genre) {
-        "Fantasy" -> "Narrate like a rich, vivid audiobook storyteller with dramatic warmth and immersive pacing."
-        "Sci-Fi" -> "Speak calmly, clearly, and crisply with subtle awe and steady futuristic poise."
-        "Thriller / Mystery" -> "Speak in a low, tense, measured voice with quiet suspense and crisp pauses."
-        "Horror" -> "Speak slowly and softly with eerie tension and haunting atmosphere."
-        "Romance" -> "Speak warmly, softly, and expressively with tender, intimate emotion."
-        "Non-Fiction / Self-Help" -> "Speak clearly, warmly, and encouragingly like a friendly mentor."
-        "Biography / History" -> "Speak with grounded, thoughtful authority like a documentary narrator."
-        "Children's" -> "Speak brightly, warmly, and playfully with joyful storytelling energy."
-        else -> "Speak naturally and expressively like a polished audiobook narrator."
-    }
-
-    fun qwenVoiceOption(speakerId: String): QwenVoiceOption =
-        qwenVoices.firstOrNull { it.speakerId.equals(speakerId, ignoreCase = true) } ?: qwenVoices.first()
-
-    // ---- Free Qwen3-TTS GPU Server Client + Persistent Offline Chapter Downloads ----
-
-    private val qwenClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
-    }
-
-    fun normalizeServerUrl(raw: String): String =
-        raw.trim().trimEnd('/')
-
-    private fun qwenChapterDir(context: Context, bookId: String, chapterIndex: Int, speaker: String): File {
-        val safeSpeaker = speaker.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-        return File(context.filesDir, "downloaded_chapters/$bookId/ch_${chapterIndex}_$safeSpeaker")
-    }
-
-    fun qwenChunkFile(context: Context, bookId: String, chapterIndex: Int, chunkIndex: Int, speaker: String): File =
-        File(qwenChapterDir(context, bookId, chapterIndex, speaker), "line_${chunkIndex}.wav")
-
-    fun isQwenChunkDownloaded(context: Context, bookId: String, chapterIndex: Int, chunkIndex: Int, speaker: String): Boolean {
-        val f = qwenChunkFile(context, bookId, chapterIndex, chunkIndex, speaker)
-        return f.exists() && f.length() > 128
-    }
-
-    fun countQwenDownloadedChunks(context: Context, bookId: String, chapterIndex: Int, totalChunks: Int, speaker: String): Int {
-        val dir = qwenChapterDir(context, bookId, chapterIndex, speaker)
-        if (!dir.exists()) return 0
-        var count = 0
-        for (i in 0 until totalChunks) {
-            val f = File(dir, "line_${i}.wav")
-            if (f.exists() && f.length() > 128) count++
-        }
-        return count
-    }
-
-    fun deleteQwenChapterDownloads(context: Context, bookId: String, chapterIndex: Int, speaker: String): Int {
-        val dir = qwenChapterDir(context, bookId, chapterIndex, speaker)
-        if (!dir.exists()) return 0
-        var count = 0
-        dir.listFiles()?.forEach { if (it.delete()) count++ }
-        dir.delete()
-        return count
-    }
-
-    suspend fun testQwenServer(serverUrl: String): String = withContext(Dispatchers.IO) {
-        val base = normalizeServerUrl(serverUrl)
-        if (!base.startsWith("http://") && !base.startsWith("https://")) {
-            error("Enter a valid URL starting with https:// or http://")
-        }
-        val t0 = System.currentTimeMillis()
-        val req = Request.Builder().url("$base/health").get().build()
-        qwenClient.newCall(req).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                error("Server returned HTTP ${resp.code}. Make sure your Colab cell is running.")
-            }
-            val ms = System.currentTimeMillis() - t0
-            val json = try { JSONObject(body) } catch (_: Exception) { null }
-            val model = json?.optString("model", "Qwen3-TTS") ?: "Qwen3-TTS"
-            val gpu = json?.optString("gpu", "GPU") ?: "GPU"
-            "Connected! $model on $gpu (${ms} ms)"
-        }
-    }
-
-    suspend fun synthesizeChunkQwen(
-        context: Context,
-        serverUrl: String,
-        text: String,
-        profile: VoiceProfile,
-        speaker: String,
-        bookId: String,
-        chapterIndex: Int,
-        chunkIndex: Int
-    ): Pair<File, Boolean> = withContext(Dispatchers.IO) {
-        val outFile = qwenChunkFile(context, bookId, chapterIndex, chunkIndex, speaker)
-        if (outFile.exists() && outFile.length() > 128) {
-            return@withContext outFile to true
-        }
-
-        val base = normalizeServerUrl(serverUrl)
-        if (base.isBlank()) {
-            error("No Qwen3 server URL set. Tap 'Qwen Server' and paste your Colab link.")
-        }
-
-        val payload = JSONObject().apply {
-            put("text", text)
-            put("speaker", speaker)
-            put("language", "English")
-            put("instruct", qwenInstructForGenre(profile))
-        }.toString()
-
-        val mediaType = "application/json; charset=utf-8".toMediaType()
-        val req = Request.Builder()
-            .url("$base/tts")
-            .post(payload.toRequestBody(mediaType))
-            .build()
-
-        outFile.parentFile?.mkdirs()
-        val tmpFile = File(outFile.parentFile, "${outFile.name}.tmp")
-
-        try {
-            qwenClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val err = resp.body?.string()?.take(180).orEmpty()
-                    error("Qwen server HTTP ${resp.code}${if (err.isNotBlank()) ": $err" else ""}")
-                }
-                val bytes = resp.body?.bytes() ?: error("Empty audio response from Qwen server.")
-                if (bytes.size <= 128) error("Invalid WAV returned from Qwen server.")
-                tmpFile.writeBytes(bytes)
-            }
-            if (outFile.exists()) outFile.delete()
-            if (!tmpFile.renameTo(outFile)) {
-                tmpFile.copyTo(outFile, overwrite = true)
-                tmpFile.delete()
-            }
-            outFile to false
-        } catch (e: Exception) {
-            tmpFile.delete()
-            throw e
-        }
-    }
-
-    /**
-     * Downloadable offline Kokoro-82M voice packs.
+     * Downloadable offline neural voice packs (KittenTTS, Piper & Kokoro-82M).
      * INT8 quantized packs are ~2-3x smaller & noticeably faster on Android CPUs.
      * Legacy FP32 packs remain listed if already downloaded so users never lose them.
      */
     val voicePacks: List<VoicePack> = listOf(
         VoicePack(
+            id = "kitten-nano-en-v0_1-fp16",
+            name = "KittenTTS Ultra-Fast (8 Voices · Tiny)",
+            description = "Fastest offline neural voices! Downloads in seconds and runs with near-zero lag on any phone.",
+            approxSizeLabel = "~26 MB",
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-nano-en-v0_1-fp16.tar.bz2",
+            isMultilingual = false,
+            isFastInt8 = true,
+            engineType = "kitten"
+        ),
+        VoicePack(
+            id = "vits-piper-en_US-ryan-medium",
+            name = "Piper Ryan Fast (Male Narrator)",
+            description = "Blazing-fast natural American male storyteller. Smooth continuous playback offline.",
+            approxSizeLabel = "~64 MB",
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-ryan-medium.tar.bz2",
+            isMultilingual = false,
+            isFastInt8 = true,
+            engineType = "vits"
+        ),
+        VoicePack(
+            id = "vits-piper-en_US-lessac-medium",
+            name = "Piper Lessac Fast (Female Narrator)",
+            description = "Blazing-fast clear American female narrator. Smooth continuous playback offline.",
+            approxSizeLabel = "~64 MB",
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-medium.tar.bz2",
+            isMultilingual = false,
+            isFastInt8 = true,
+            engineType = "vits"
+        ),
+        VoicePack(
             id = "kokoro-int8-en-v0_19",
             name = "Kokoro English Fast (INT8 · 11 Voices)",
-            description = "Recommended! ~2-3x faster on phones. Warm American & British narrators.",
+            description = "Best offline audiobook quality! Warm American & British narrators.",
             approxSizeLabel = "~103 MB",
             url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2",
             isMultilingual = false,
@@ -612,8 +462,28 @@ object BookAudioEngine {
         return voicePacks.firstOrNull { it.id == packId } ?: voicePacks.first()
     }
 
-    fun kokoroVoicesForPack(pack: VoicePack): List<KokoroVoiceOption> =
-        if (pack.isMultilingual) multilingualVoices else englishVoices
+    val kittenVoices: List<KokoroVoiceOption> = listOf(
+        KokoroVoiceOption(0, "Marcus", "expr-voice-2-m", "American", "Male", "Warm, natural male"),
+        KokoroVoiceOption(1, "Claire", "expr-voice-2-f", "American", "Female", "Clear, expressive female"),
+        KokoroVoiceOption(2, "David", "expr-voice-3-m", "American", "Male", "Steady storyteller male"),
+        KokoroVoiceOption(3, "Maya", "expr-voice-3-f", "American", "Female", "Gentle, engaging female"),
+        KokoroVoiceOption(4, "Liam", "expr-voice-4-m", "American", "Male", "Crisp, articulate male"),
+        KokoroVoiceOption(5, "Hannah", "expr-voice-4-f", "American", "Female", "Bright, warm female"),
+        KokoroVoiceOption(6, "Noah", "expr-voice-5-m", "American", "Male", "Deep, calm male"),
+        KokoroVoiceOption(7, "Sofia", "expr-voice-5-f", "American", "Female", "Soft, smooth female")
+    )
+
+    fun kokoroVoicesForPack(pack: VoicePack): List<KokoroVoiceOption> = when (pack.engineType) {
+        "kitten" -> kittenVoices
+        "vits" -> listOf(
+            if (pack.id.contains("lessac")) {
+                KokoroVoiceOption(0, "Lessac", "lessac", "American", "Female", "Clear, natural Piper narrator")
+            } else {
+                KokoroVoiceOption(0, "Ryan", "ryan", "American", "Male", "Warm, natural Piper narrator")
+            }
+        )
+        else -> if (pack.isMultilingual) multilingualVoices else englishVoices
+    }
 
     fun resolveKokoroSpeakerId(
         pack: VoicePack,
@@ -624,6 +494,18 @@ object BookAudioEngine {
         val validVoices = kokoroVoicesForPack(pack)
         if (manualSid != null && validVoices.any { it.sid == manualSid }) {
             return manualSid
+        }
+        if (pack.engineType == "vits") return 0
+        if (pack.engineType == "kitten") {
+            return when (profile.genre) {
+                "Fantasy", "Biography / History" -> 2
+                "Thriller / Mystery", "Horror" -> 6
+                "Sci-Fi" -> 4
+                "Romance" -> 7
+                "Children's" -> 5
+                "Non-Fiction / Self-Help" -> 1
+                else -> if (profile.prefersFemale) 3 else 0
+            }
         }
         val effectiveAccent = if (accent == AccentPreference.AUTO) profile.defaultAccent else accent
         return if (pack.isMultilingual) {
@@ -781,13 +663,27 @@ object BookAudioEngine {
     fun packDir(context: Context, packId: String): File =
         File(packsRootDir(context), packId)
 
+    private fun hasRequiredPackFiles(dir: File, pack: VoicePack): Boolean {
+        val hasTokens = findFile(dir, "tokens.txt") != null
+        return when (pack.engineType) {
+            "vits" -> hasTokens && findFirstOnnx(dir) != null
+            "kitten" -> hasTokens && findFirstOnnx(dir) != null && findFile(dir, "voices.bin") != null
+            else -> hasTokens &&
+                (findFile(dir, "model.int8.onnx") != null || findFile(dir, "model.onnx") != null) &&
+                findFile(dir, "voices.bin") != null
+        }
+    }
+
+    private fun findFirstOnnx(root: File): File? =
+        root.walkTopDown()
+            .filter { it.isFile && it.name.endsWith(".onnx", ignoreCase = true) }
+            .sortedBy { it.name }
+            .firstOrNull()
+
     fun isPackInstalled(context: Context, packId: String): Boolean {
         val dir = packDir(context, packId)
         if (!dir.exists() || !dir.isDirectory) return false
-        val hasModel = findFile(dir, "model.int8.onnx") != null || findFile(dir, "model.onnx") != null
-        val hasVoices = findFile(dir, "voices.bin") != null
-        val hasTokens = findFile(dir, "tokens.txt") != null
-        return hasModel && hasVoices && hasTokens
+        return hasRequiredPackFiles(dir, voicePackById(packId))
     }
 
     fun installedPackIds(context: Context): List<String> =
@@ -798,9 +694,11 @@ object BookAudioEngine {
             return preferredPackId
         }
         val installed = installedPackIds(context)
-        // Prefer fast INT8 multilingual, then INT8 English, then anything installed
         return installed.firstOrNull { it == "kokoro-int8-multi-lang-v1_0" }
             ?: installed.firstOrNull { it == "kokoro-int8-en-v0_19" }
+            ?: installed.firstOrNull { it == "kitten-nano-en-v0_1-fp16" }
+            ?: installed.firstOrNull { it == "vits-piper-en_US-ryan-medium" }
+            ?: installed.firstOrNull { it == "vits-piper-en_US-lessac-medium" }
             ?: installed.firstOrNull()
     }
 
@@ -863,9 +761,7 @@ object BookAudioEngine {
             extractTarBz2(tempArchive, stagingDir)
             tempArchive.delete()
 
-            val ok = (findFile(stagingDir, "model.int8.onnx") != null || findFile(stagingDir, "model.onnx") != null) &&
-                findFile(stagingDir, "voices.bin") != null &&
-                findFile(stagingDir, "tokens.txt") != null
+            val ok = hasRequiredPackFiles(stagingDir, pack)
             if (!ok) {
                 error("Voice pack archive is missing required model files.")
             }
@@ -953,39 +849,76 @@ object BookAudioEngine {
             error("Voice pack '${pack.name}' is not downloaded yet. Tap Voice Packs to download it once.")
         }
 
-        val modelFile = findFile(dir, "model.int8.onnx")
-            ?: findFile(dir, "model.onnx")
-            ?: error("Missing model.onnx in ${pack.id}")
-        val voicesFile = findFile(dir, "voices.bin") ?: error("Missing voices.bin in ${pack.id}")
         val tokensFile = findFile(dir, "tokens.txt") ?: error("Missing tokens.txt in ${pack.id}")
         val espeakDir = findDir(dir, "espeak-ng-data")?.absolutePath.orEmpty()
         val dictDir = findDir(dir, "dict")?.absolutePath.orEmpty()
 
-        val lexicons = dir.walkTopDown()
-            .filter { it.isFile && it.name.startsWith("lexicon") && it.name.endsWith(".txt") }
-            .map { it.absolutePath }
-            .sorted()
-            .joinToString(",")
-
-        val kokoroConfig = OfflineTtsKokoroModelConfig(
-            model = modelFile.absolutePath,
-            voices = voicesFile.absolutePath,
-            tokens = tokensFile.absolutePath,
-            dataDir = espeakDir,
-            lexicon = lexicons,
-            lang = if (pack.isMultilingual) "" else "en-us",
-            dictDir = dictDir,
-            lengthScale = 1.0f
-        )
-
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        val modelConfig = when (pack.engineType) {
+            "kitten" -> {
+                val modelFile = findFile(dir, "model.fp16.onnx")
+                    ?: findFirstOnnx(dir)
+                    ?: error("Missing KittenTTS .onnx model in ${pack.id}")
+                val voicesFile = findFile(dir, "voices.bin") ?: error("Missing voices.bin in ${pack.id}")
+                OfflineTtsModelConfig(
+                    kitten = OfflineTtsKittenModelConfig(
+                        model = modelFile.absolutePath,
+                        voices = voicesFile.absolutePath,
+                        tokens = tokensFile.absolutePath,
+                        dataDir = espeakDir,
+                        lengthScale = 1.0f
+                    ),
+                    numThreads = threads,
+                    debug = false,
+                    provider = "cpu"
+                )
+            }
+            "vits" -> {
+                val modelFile = findFirstOnnx(dir) ?: error("Missing Piper .onnx model in ${pack.id}")
+                OfflineTtsModelConfig(
+                    vits = OfflineTtsVitsModelConfig(
+                        model = modelFile.absolutePath,
+                        tokens = tokensFile.absolutePath,
+                        dataDir = espeakDir,
+                        noiseScale = 0.667f,
+                        noiseScaleW = 0.8f,
+                        lengthScale = 1.0f
+                    ),
+                    numThreads = threads,
+                    debug = false,
+                    provider = "cpu"
+                )
+            }
+            else -> {
+                val modelFile = findFile(dir, "model.int8.onnx")
+                    ?: findFile(dir, "model.onnx")
+                    ?: error("Missing model.onnx in ${pack.id}")
+                val voicesFile = findFile(dir, "voices.bin") ?: error("Missing voices.bin in ${pack.id}")
+                val lexicons = dir.walkTopDown()
+                    .filter { it.isFile && it.name.startsWith("lexicon") && it.name.endsWith(".txt") }
+                    .map { it.absolutePath }
+                    .sorted()
+                    .joinToString(",")
+                OfflineTtsModelConfig(
+                    kokoro = OfflineTtsKokoroModelConfig(
+                        model = modelFile.absolutePath,
+                        voices = voicesFile.absolutePath,
+                        tokens = tokensFile.absolutePath,
+                        dataDir = espeakDir,
+                        lexicon = lexicons,
+                        lang = if (pack.isMultilingual) "" else "en-us",
+                        dictDir = dictDir,
+                        lengthScale = 1.0f
+                    ),
+                    numThreads = threads,
+                    debug = false,
+                    provider = "cpu"
+                )
+            }
+        }
+
         val ttsConfig = OfflineTtsConfig(
-            model = OfflineTtsModelConfig(
-                kokoro = kokoroConfig,
-                numThreads = threads,
-                debug = false,
-                provider = "cpu"
-            ),
+            model = modelConfig,
             maxNumSentences = 1
         )
 

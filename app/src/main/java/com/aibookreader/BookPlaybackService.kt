@@ -56,8 +56,6 @@ data class ReaderUiState(
     val currentProfile: VoiceProfile = BookAudioEngine.profileForGenre("General Fiction"),
     val manualKokoroSid: Int? = null,
     val manualSystemVoiceId: String? = null,
-    val manualQwenSpeaker: String? = null,
-    val qwenServerUrl: String = "",
     val activePackId: String = BookAudioEngine.voicePacks.first().id,
     val speed: Float = 1.0f,
     val statusText: String = "Ready",
@@ -102,12 +100,8 @@ object ChapterTimeEstimator {
         val book = s.book ?: return LongArray(0)
         val chapter = book.chapters.getOrNull(s.chapterIndex) ?: return LongArray(0)
         val effectiveRate = (s.currentProfile.pace * s.speed).coerceIn(0.55f, 2.2f)
-        val useMeasured = s.engineMode == EngineMode.KOKORO || s.engineMode == EngineMode.QWEN_SERVER
-        val packId = if (s.engineMode == EngineMode.QWEN_SERVER) {
-            "qwen_${s.manualQwenSpeaker ?: BookAudioEngine.qwenSpeakerForGenre(s.currentProfile)}"
-        } else {
-            s.activePackId
-        }
+        val useMeasured = s.engineMode == EngineMode.KOKORO
+        val packId = s.activePackId
         val speedFactor = s.speed.coerceIn(0.55f, 2.2f)
 
         return LongArray(chapter.chunks.size) { idx ->
@@ -207,7 +201,6 @@ object PlaybackController {
         val savedGenre = prefs.getString("book_${book.id}_genre", null)
         val savedKokoroSid = prefs.getInt("book_${book.id}_sid", -1)
         val savedSysVoice = prefs.getString("book_${book.id}_sys_voice", null)
-        val savedQwenSpeaker = prefs.getString("book_${book.id}_qwen_speaker", null)
         val ch = prefs.getInt("book_${book.id}_chapter", 0).coerceIn(0, book.chapters.lastIndex)
         val ck = prefs.getInt("book_${book.id}_chunk", 0).coerceIn(0, book.chapters[ch].chunks.lastIndex)
         val profile = if (!savedGenre.isNullOrBlank()) {
@@ -224,7 +217,6 @@ object PlaybackController {
                 currentProfile = profile,
                 manualKokoroSid = if (savedKokoroSid >= 0) savedKokoroSid else null,
                 manualSystemVoiceId = savedSysVoice?.takeIf { it.isNotBlank() },
-                manualQwenSpeaker = savedQwenSpeaker?.takeIf { it.isNotBlank() },
                 statusText = if (!savedGenre.isNullOrBlank()) {
                     "Resumed '${book.title}' (${book.totalChunks} lines)."
                 } else {
@@ -250,7 +242,6 @@ object PlaybackController {
         val engineMode = EngineMode.fromId(prefs.getString("engine_mode", defaultEngine.id))
         val accent = AccentPreference.fromId(prefs.getString("accent_pref", AccentPreference.INDIAN.id))
         val speed = prefs.getFloat("speed", 1.0f).coerceIn(0.6f, 2.0f)
-        val qwenUrl = prefs.getString("qwen_server_url", "").orEmpty()
         val packId = installedBest ?: prefs.getString("active_pack_id", BookAudioEngine.voicePacks.first().id)
             ?: BookAudioEngine.voicePacks.first().id
 
@@ -259,7 +250,6 @@ object PlaybackController {
                 engineMode = engineMode,
                 accentPreference = accent,
                 speed = speed,
-                qwenServerUrl = qwenUrl,
                 activePackId = packId
             )
             updated.copy(
@@ -278,21 +268,13 @@ object PlaybackController {
             .putString("book_${book.id}_genre", s.currentProfile.genre)
             .putInt("book_${book.id}_sid", s.manualKokoroSid ?: -1)
             .putString("book_${book.id}_sys_voice", s.manualSystemVoiceId ?: "")
-            .putString("book_${book.id}_qwen_speaker", s.manualQwenSpeaker ?: "")
             .apply()
     }
-
-    fun resolvedQwenSpeaker(s: ReaderUiState): String =
-        s.manualQwenSpeaker?.takeIf { it.isNotBlank() } ?: BookAudioEngine.qwenSpeakerForGenre(s.currentProfile)
 
     fun countDownloadedForCurrentChapter(context: Context, s: ReaderUiState): Int {
         val book = s.book ?: return 0
         val ch = book.chapters.getOrNull(s.chapterIndex) ?: return 0
         return when (s.engineMode) {
-            EngineMode.QWEN_SERVER -> {
-                val spk = resolvedQwenSpeaker(s)
-                BookAudioEngine.countQwenDownloadedChunks(context, book.id, s.chapterIndex, ch.chunks.size, spk)
-            }
             EngineMode.KOKORO -> {
                 val pack = BookAudioEngine.voicePackById(s.activePackId)
                 val sid = BookAudioEngine.resolveKokoroSpeakerId(pack, s.currentProfile, s.accentPreference, s.manualKokoroSid)
@@ -308,43 +290,12 @@ object PlaybackController {
         }
     }
 
-    fun setQwenServerUrl(context: Context, url: String) {
-        val clean = BookAudioEngine.normalizeServerUrl(url)
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putString("qwen_server_url", clean)
-            .apply()
-        _state.update { s ->
-            s.copy(qwenServerUrl = clean)
-        }
-    }
-
-    fun setManualQwenSpeaker(context: Context, speakerId: String) {
-        val opt = BookAudioEngine.qwenVoiceOption(speakerId)
-        _state.update { s ->
-            val updated = s.copy(
-                engineMode = EngineMode.QWEN_SERVER,
-                manualQwenSpeaker = opt.speakerId,
-                activeVoiceLabel = opt.shortLabel,
-                statusText = "Selected: ${opt.shortLabel}"
-            )
-            updated.copy(downloadedLinesInChapter = countDownloadedForCurrentChapter(context, updated))
-        }
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putString("engine_mode", EngineMode.QWEN_SERVER.id)
-            .apply()
-        saveBookProgress(context)
-        sendAction(context, ACTION_RELOAD_VOICE)
-    }
-
     fun resolveVoiceLabel(context: Context, s: ReaderUiState): String {
         return when (s.engineMode) {
             EngineMode.KOKORO -> {
                 val pack = BookAudioEngine.voicePackById(s.activePackId)
                 val sid = BookAudioEngine.resolveKokoroSpeakerId(pack, s.currentProfile, s.accentPreference, s.manualKokoroSid)
                 BookAudioEngine.voiceLabelFor(pack, sid)
-            }
-            EngineMode.QWEN_SERVER -> {
-                BookAudioEngine.qwenVoiceOption(resolvedQwenSpeaker(s)).shortLabel
             }
             EngineMode.INSTANT_SYSTEM -> {
                 val picked = BookAudioEngine.pickSystemVoiceForProfile(
@@ -403,7 +354,6 @@ object PlaybackController {
                 currentProfile = profile,
                 manualKokoroSid = null,
                 manualSystemVoiceId = null,
-                manualQwenSpeaker = null,
                 statusText = "Genre: ${profile.genre}"
             )
             updated.copy(
@@ -879,8 +829,8 @@ class BookPlaybackService : Service() {
         registerNoisyReceiver()
         acquireWakeLock()
 
-        // Resume paused file-based audio (Kokoro or Qwen3) mid-sentence instantly
-        if ((s.engineMode == EngineMode.KOKORO || s.engineMode == EngineMode.QWEN_SERVER) && isPausedMidChunk && currentPlayer != null) {
+        // Resume paused file-based offline audio mid-sentence instantly
+        if (s.engineMode == EngineMode.KOKORO && isPausedMidChunk && currentPlayer != null) {
             try {
                 currentPlayer?.start()
                 applyPlaybackSpeed(currentPlayer, s.speed, onlyIfPlaying = true)
@@ -915,7 +865,7 @@ class BookPlaybackService : Service() {
         pendingSystemSpeakAfterInit = false
 
         val s = PlaybackController.state.value
-        if (s.engineMode == EngineMode.KOKORO || s.engineMode == EngineMode.QWEN_SERVER) {
+        if (s.engineMode == EngineMode.KOKORO) {
             currentPlayer?.let {
                 try {
                     if (it.isPlaying) {
@@ -1010,7 +960,7 @@ class BookPlaybackService : Service() {
 
     private fun handleSpeedChanged() {
         val s = PlaybackController.state.value
-        if (s.engineMode == EngineMode.KOKORO || s.engineMode == EngineMode.QWEN_SERVER) {
+        if (s.engineMode == EngineMode.KOKORO) {
             // NEVER call setPlaybackParams on a paused/prepared MediaPlayer — Android auto-starts it!
             applyPlaybackSpeed(currentPlayer, s.speed, onlyIfPlaying = true)
         } else if (s.isPlaying) {
@@ -1104,7 +1054,6 @@ class BookPlaybackService : Service() {
         when (s.engineMode) {
             EngineMode.INSTANT_SYSTEM -> playWithSystemTts(text, s)
             EngineMode.KOKORO -> playWithKokoro(text, s)
-            EngineMode.QWEN_SERVER -> playWithQwen(text, s)
         }
     }
 
@@ -1256,87 +1205,6 @@ class BookPlaybackService : Service() {
         }
     }
 
-    private fun playWithQwen(text: String, s: ReaderUiState) {
-        try { systemTts?.stop() } catch (_: Exception) {}
-        activeUtteranceId = null
-
-        val book = s.book ?: return
-        val speaker = PlaybackController.resolvedQwenSpeaker(s)
-        val voiceLabel = BookAudioEngine.qwenVoiceOption(speaker).shortLabel
-        val expectedKey = "qwen_$speaker|${book.id}|${s.chapterIndex}|${s.chunkIndex}"
-
-        // Instant gapless handoff if nextMediaPlayer was already prepared silently!
-        val prepped = preparedNextPlayer
-        if (prepped != null && preparedNextKey == expectedKey) {
-            preparedNextPlayer = null
-            preparedNextKey = null
-            releaseCurrentPlayerOnly()
-            currentPlayer = prepped
-            val handoffGen = ++playbackGeneration
-            attachCompletionListeners(prepped, handoffGen)
-            try {
-                prepped.start()
-                applyPlaybackSpeed(prepped, s.speed, onlyIfPlaying = true)
-                PlaybackController.updateState {
-                    it.copy(
-                        isSynthesizing = false,
-                        activeVoiceLabel = voiceLabel,
-                        statusText = "Playing Qwen3 · $voiceLabel"
-                    )
-                }
-                startProgressTicker()
-                refreshChapterTimeState(pushSession = true)
-                updateMediaSessionAndNotification()
-                ensurePrefetchRunning(s.chapterIndex, s.chunkIndex)
-                return
-            } catch (_: Exception) {
-                releaseCurrentPlayerOnly()
-            }
-        }
-
-        val myGen = ++playbackGeneration
-        activePlaybackJob?.cancel()
-
-        val alreadyDownloaded = BookAudioEngine.isQwenChunkDownloaded(
-            this, book.id, s.chapterIndex, s.chunkIndex, speaker
-        )
-        if (!alreadyDownloaded && s.qwenServerUrl.isBlank()) {
-            pausePlayback("No Qwen3 server URL set — tap 'Qwen Server' to connect Colab.")
-            return
-        }
-
-        PlaybackController.updateState {
-            it.copy(
-                isSynthesizing = !alreadyDownloaded,
-                activeVoiceLabel = voiceLabel,
-                statusText = if (alreadyDownloaded) "Playing offline · $voiceLabel" else "Generating with Qwen3…"
-            )
-        }
-        updateMediaSessionAndNotification()
-
-        activePlaybackJob = serviceScope.launch {
-            try {
-                val (audioFile, wasCached) = BookAudioEngine.synthesizeChunkQwen(
-                    this@BookPlaybackService,
-                    s.qwenServerUrl,
-                    text,
-                    s.currentProfile,
-                    speaker,
-                    book.id,
-                    s.chapterIndex,
-                    s.chunkIndex
-                )
-                if (myGen != playbackGeneration || !PlaybackController.state.value.isPlaying) return@launch
-                PlaybackController.refreshDownloadCount(this@BookPlaybackService)
-                startMediaPlayer(audioFile, wasCached, voiceLabel, PlaybackController.state.value.speed, myGen)
-                ensurePrefetchRunning(s.chapterIndex, s.chunkIndex)
-            } catch (e: Exception) {
-                if (myGen != playbackGeneration) return@launch
-                pausePlayback("Qwen3 error: ${e.message ?: "Check Colab link"}")
-            }
-        }
-    }
-
     private fun startDownloadCurrentChapter() {
         val s = PlaybackController.state.value
         val book = s.book ?: return
@@ -1348,26 +1216,16 @@ class BookPlaybackService : Service() {
             }
             return
         }
-        if (s.engineMode == EngineMode.QWEN_SERVER && s.qwenServerUrl.isBlank()) {
-            PlaybackController.updateState {
-                it.copy(statusText = "Paste your Colab URL in 'Qwen Server' first to download chapters.")
-            }
-            return
-        }
         if (s.engineMode == EngineMode.KOKORO && !BookAudioEngine.isPackInstalled(this, s.activePackId)) {
             PlaybackController.updateState {
-                it.copy(statusText = "Download a Kokoro Voice Pack first.")
+                it.copy(statusText = "Download an Offline AI Voice Pack first.")
             }
             return
         }
 
         downloadChapterJob?.cancel()
-        val chIdx = s.chapterIndex
         val total = chapter.chunks.size
-        val mode = s.engineMode
         val profile = s.currentProfile
-        val qwenSpeaker = PlaybackController.resolvedQwenSpeaker(s)
-        val qwenUrl = s.qwenServerUrl
         val packId = s.activePackId
         val pack = BookAudioEngine.voicePackById(packId)
         val kokoroSid = BookAudioEngine.resolveKokoroSpeakerId(pack, profile, s.accentPreference, s.manualKokoroSid)
@@ -1375,7 +1233,7 @@ class BookPlaybackService : Service() {
         PlaybackController.updateState {
             it.copy(
                 isDownloadingChapter = true,
-                statusText = "Downloading chapter offline (0/$total)…"
+                statusText = "Caching chapter offline (0/$total)…"
             )
         }
 
@@ -1384,31 +1242,18 @@ class BookPlaybackService : Service() {
             try {
                 for (i in 0 until total) {
                     val line = chapter.chunks[i]
-                    if (mode == EngineMode.QWEN_SERVER) {
-                        BookAudioEngine.synthesizeChunkQwen(
-                            this@BookPlaybackService,
-                            qwenUrl,
-                            line,
-                            profile,
-                            qwenSpeaker,
-                            book.id,
-                            chIdx,
-                            i
-                        )
-                    } else {
-                        BookAudioEngine.synthesizeChunkOffline(
-                            this@BookPlaybackService,
-                            line,
-                            profile,
-                            pack.id,
-                            kokoroSid
-                        )
-                    }
+                    BookAudioEngine.synthesizeChunkOffline(
+                        this@BookPlaybackService,
+                        line,
+                        profile,
+                        pack.id,
+                        kokoroSid
+                    )
                     completed = i + 1
                     PlaybackController.updateState {
                         it.copy(
                             downloadedLinesInChapter = completed,
-                            statusText = "Downloading chapter offline ($completed/$total)…"
+                            statusText = "Caching chapter offline ($completed/$total)…"
                         )
                     }
                 }
@@ -1424,7 +1269,7 @@ class BookPlaybackService : Service() {
                     it.copy(
                         isDownloadingChapter = false,
                         downloadedLinesInChapter = completed,
-                        statusText = "Download stopped at $completed/$total: ${e.message ?: "Error"}"
+                        statusText = "Stopped at $completed/$total: ${e.message ?: "Error"}"
                     )
                 }
             }
@@ -1451,13 +1296,8 @@ class BookPlaybackService : Service() {
             prepare()
             val curState = PlaybackController.state.value
             curState.book?.let { b ->
-                val durKey = if (curState.engineMode == EngineMode.QWEN_SERVER) {
-                    "qwen_${PlaybackController.resolvedQwenSpeaker(curState)}"
-                } else {
-                    curState.activePackId
-                }
                 ChapterTimeEstimator.recordMeasuredDuration(
-                    b.id, curState.chapterIndex, curState.chunkIndex, durKey, duration.toLong()
+                    b.id, curState.chapterIndex, curState.chunkIndex, curState.activePackId, duration.toLong()
                 )
             }
             attachCompletionListeners(this, gen)
@@ -1534,22 +1374,18 @@ class BookPlaybackService : Service() {
      */
     private fun ensurePrefetchRunning(startCh: Int, startCk: Int) {
         val s = PlaybackController.state.value
-        if (s.engineMode != EngineMode.KOKORO && s.engineMode != EngineMode.QWEN_SERVER) return
+        if (s.engineMode != EngineMode.KOKORO) return
         if (prefetchJob?.isActive == true) return
 
-        val startMode = s.engineMode
         val packId = s.activePackId
         val bookId = s.book?.id ?: return
-        val qwenSpeaker = PlaybackController.resolvedQwenSpeaker(s)
 
         prefetchJob = serviceScope.launch {
             while (true) {
                 val cur = PlaybackController.state.value
-                if (!cur.isPlaying || cur.engineMode != startMode) break
+                if (!cur.isPlaying || cur.engineMode != EngineMode.KOKORO) break
                 val book = cur.book ?: break
-                if (book.id != bookId) break
-                if (startMode == EngineMode.KOKORO && cur.activePackId != packId) break
-                if (startMode == EngineMode.QWEN_SERVER && PlaybackController.resolvedQwenSpeaker(cur) != qwenSpeaker) break
+                if (book.id != bookId || cur.activePackId != packId) break
 
                 val pack = BookAudioEngine.voicePackById(cur.activePackId)
                 val resolvedSid = BookAudioEngine.resolveKokoroSpeakerId(
@@ -1575,13 +1411,8 @@ class BookPlaybackService : Service() {
                         ck = 0
                     }
                     val candidate = book.chapters.getOrNull(ch)?.chunks?.getOrNull(ck) ?: break
-                    val cached = if (startMode == EngineMode.QWEN_SERVER) {
-                        BookAudioEngine.isQwenChunkDownloaded(this@BookPlaybackService, book.id, ch, ck, qwenSpeaker)
-                    } else {
-                        BookAudioEngine.isCachedChunk(this@BookPlaybackService, candidate, profile, pack.id, resolvedSid)
-                    }
+                    val cached = BookAudioEngine.isCachedChunk(this@BookPlaybackService, candidate, profile, pack.id, resolvedSid)
                     if (!cached) {
-                        if (startMode == EngineMode.QWEN_SERVER && cur.qwenServerUrl.isBlank()) break
                         targetFound = true
                         targetCh = ch
                         targetCk = ck
@@ -1589,52 +1420,24 @@ class BookPlaybackService : Service() {
                         targetOffset = offset
                         break
                     } else if (offset == 1) {
-                        if (startMode == EngineMode.QWEN_SERVER) {
-                            val file = BookAudioEngine.qwenChunkFile(this@BookPlaybackService, book.id, ch, ck, qwenSpeaker)
-                            val key = "qwen_$qwenSpeaker|${book.id}|$ch|$ck"
-                            if (preparedNextKey != key || preparedNextPlayer == null) {
-                                buildSilentPreparedPlayer(file, key)
-                            }
-                        } else {
-                            prepareNextSilent(candidate, profile, pack.id, resolvedSid, ch, ck)
-                        }
+                        prepareNextSilent(candidate, profile, pack.id, resolvedSid, ch, ck)
                     }
                 }
 
                 if (!targetFound) break
 
                 try {
-                    val (file, _) = if (startMode == EngineMode.QWEN_SERVER) {
-                        BookAudioEngine.synthesizeChunkQwen(
-                            this@BookPlaybackService,
-                            cur.qwenServerUrl,
-                            targetText,
-                            profile,
-                            qwenSpeaker,
-                            book.id,
-                            targetCh,
-                            targetCk
-                        )
-                    } else {
-                        BookAudioEngine.synthesizeChunkOffline(
-                            this@BookPlaybackService,
-                            targetText,
-                            profile,
-                            pack.id,
-                            resolvedSid
-                        )
-                    }
-                    if (startMode == EngineMode.QWEN_SERVER) {
-                        PlaybackController.refreshDownloadCount(this@BookPlaybackService)
-                    }
+                    val (file, _) = BookAudioEngine.synthesizeChunkOffline(
+                        this@BookPlaybackService,
+                        targetText,
+                        profile,
+                        pack.id,
+                        resolvedSid
+                    )
                     val after = PlaybackController.state.value
                     val immediateNext = computeNextPosition(after.book, after.chapterIndex, after.chunkIndex)
                     if (targetOffset == 1 || (immediateNext != null && immediateNext.first == targetCh && immediateNext.second == targetCk)) {
-                        val key = if (startMode == EngineMode.QWEN_SERVER) {
-                            "qwen_$qwenSpeaker|${book.id}|$targetCh|$targetCk"
-                        } else {
-                            "${pack.id}|$resolvedSid|$targetCh|$targetCk"
-                        }
+                        val key = "${pack.id}|$resolvedSid|$targetCh|$targetCk"
                         if (preparedNextKey != key) {
                             buildSilentPreparedPlayer(file, key)
                         }
@@ -1768,7 +1571,7 @@ class BookPlaybackService : Service() {
     }
 
     private fun computeCurrentChunkPosMs(s: ReaderUiState): Long {
-        if (s.engineMode == EngineMode.KOKORO || s.engineMode == EngineMode.QWEN_SERVER) {
+        if (s.engineMode == EngineMode.KOKORO) {
             val mp = currentPlayer
             return if (mp != null) {
                 try {
@@ -1810,7 +1613,7 @@ class BookPlaybackService : Service() {
         val (targetChunk, intraChunkMs) = ChapterTimeEstimator.chapterPositionToChunk(s, targetMs)
         val wasPlaying = s.isPlaying
 
-        if ((s.engineMode == EngineMode.KOKORO || s.engineMode == EngineMode.QWEN_SERVER) && targetChunk == s.chunkIndex && currentPlayer != null) {
+        if (s.engineMode == EngineMode.KOKORO && targetChunk == s.chunkIndex && currentPlayer != null) {
             try {
                 val rawPos = (intraChunkMs * s.speed.coerceIn(0.55f, 2.2f)).toInt()
                     .coerceIn(0, currentPlayer!!.duration)

@@ -77,7 +77,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSpeed: TextView
     private lateinit var btnEngineInstant: TextView
     private lateinit var btnEngineKokoro: TextView
-    private lateinit var btnEngineQwen: TextView
     private val accentChips = mutableMapOf<AccentPreference, TextView>()
 
     private val speedSteps = listOf(0.8f, 0.9f, 1.0f, 1.1f, 1.25f, 1.5f)
@@ -166,24 +165,12 @@ class MainActivity : AppCompatActivity() {
         })
         header.addView(titleCol)
 
-        val btnQwenSetup = TextView(this).apply {
-            text = "Qwen Server"
-            setTextColor(textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            background = roundedRect(cardColor, dp(14), cardBorderColor)
-            setOnClickListener { showQwenServerDialog() }
-        }
-        header.addView(btnQwenSetup)
-        header.addView(hSpacer(6))
-
         val btnPacks = TextView(this).apply {
-            text = "Packs"
+            text = "Voice Packs"
             setTextColor(textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(10), dp(7), dp(10), dp(7))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
             background = roundedRect(cardColor, dp(14), cardBorderColor)
             setOnClickListener { showVoicePacksDialog() }
         }
@@ -255,17 +242,17 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { PlaybackController.setEngineMode(this@MainActivity, EngineMode.INSTANT_SYSTEM) }
         }
         btnEngineKokoro = TextView(this).apply {
-            text = "Kokoro AI"
+            text = "Offline AI"
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(8), dp(7), dp(8), dp(7))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             setOnClickListener {
                 if (BookAudioEngine.installedPackIds(this@MainActivity).isEmpty()) {
                     showVoicePacksDialog()
                     Toast.makeText(
                         this@MainActivity,
-                        "Download a fast INT8 Kokoro pack once to use Kokoro AI.",
+                        "Download KittenTTS (~26 MB) or Piper (~64 MB) to use Offline AI.",
                         Toast.LENGTH_LONG
                     ).show()
                 } else {
@@ -273,25 +260,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        btnEngineQwen = TextView(this).apply {
-            text = "Qwen3 AI"
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(8), dp(7), dp(8), dp(7))
-            setOnClickListener {
-                val url = PlaybackController.state.value.qwenServerUrl
-                PlaybackController.setEngineMode(this@MainActivity, EngineMode.QWEN_SERVER)
-                if (url.isBlank()) {
-                    showQwenServerDialog()
-                }
-            }
-        }
         engineRow.addView(btnEngineInstant, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        engineRow.addView(hSpacer(6))
+        engineRow.addView(hSpacer(8))
         engineRow.addView(btnEngineKokoro, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        engineRow.addView(hSpacer(6))
-        engineRow.addView(btnEngineQwen, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bookCard.addView(engineRow)
         bookCard.addView(spacer(8))
 
@@ -584,31 +555,22 @@ class MainActivity : AppCompatActivity() {
         val activePack = BookAudioEngine.voicePackById(s.activePackId)
 
         // Banner
-        if (s.engineMode == EngineMode.QWEN_SERVER) {
-            if (s.qwenServerUrl.isBlank()) {
-                tvPackStatus.text = "⚠ Qwen3 AI: tap 'Qwen Server' to paste your free Google Colab link"
-                tvPackStatus.setTextColor(accentColor)
-            } else {
-                tvPackStatus.text = "✓ Qwen3 AI ready · Tap '↓ Offline' to save chapters for Airplane Mode"
-                tvPackStatus.setTextColor(okColor)
-            }
-            tvPackStatus.setOnClickListener { showQwenServerDialog() }
-        } else if (s.engineMode == EngineMode.INSTANT_SYSTEM) {
+        if (s.engineMode == EngineMode.INSTANT_SYSTEM) {
             val inCount = s.systemVoices.count { it.accent == "Indian" }
             val usCount = s.systemVoices.count { it.accent == "American" }
             tvPackStatus.text = "✓ Instant Clear active · $inCount Indian & $usCount American voices ready (0-lag)"
             tvPackStatus.setTextColor(okColor)
             tvPackStatus.setOnClickListener { showManualVoiceDialog() }
         } else if (installed.isEmpty()) {
-            tvPackStatus.text = "⚠ No Kokoro pack downloaded — tap to download fast INT8 pack"
+            tvPackStatus.text = "⚠ No offline AI pack yet — tap to download KittenTTS (~26 MB)"
             tvPackStatus.setTextColor(accentColor)
             tvPackStatus.setOnClickListener { showVoicePacksDialog() }
         } else if (activePack.isLegacy) {
-            tvPackStatus.text = "⚡ Slow FP32 pack active — tap here to get Fast INT8 (2–3x faster)"
+            tvPackStatus.text = "⚡ Slow FP32 pack active — tap here for faster offline packs"
             tvPackStatus.setTextColor(accentColor)
             tvPackStatus.setOnClickListener { showVoicePacksDialog() }
         } else {
-            tvPackStatus.text = "✓ Kokoro FAST INT8 ready: ${activePack.name} (tap to manage)"
+            tvPackStatus.text = "✓ Offline AI ready: ${activePack.name} (tap to manage)"
             tvPackStatus.setTextColor(okColor)
             tvPackStatus.setOnClickListener { showVoicePacksDialog() }
         }
@@ -616,7 +578,6 @@ class MainActivity : AppCompatActivity() {
         // Engine pills
         val instantActive = s.engineMode == EngineMode.INSTANT_SYSTEM
         val kokoroActive = s.engineMode == EngineMode.KOKORO
-        val qwenActive = s.engineMode == EngineMode.QWEN_SERVER
 
         btnEngineInstant.background = roundedRect(
             if (instantActive) accentColor else cardElevated,
@@ -631,13 +592,6 @@ class MainActivity : AppCompatActivity() {
             if (kokoroActive) Color.TRANSPARENT else cardBorderColor
         )
         btnEngineKokoro.setTextColor(if (kokoroActive) accentDarkColor else textPrimary)
-
-        btnEngineQwen.background = roundedRect(
-            if (qwenActive) accentColor else cardElevated,
-            dp(10),
-            if (qwenActive) Color.TRANSPARENT else cardBorderColor
-        )
-        btnEngineQwen.setTextColor(if (qwenActive) accentDarkColor else textPrimary)
 
         // Accent pills
         for ((pref, chip) in accentChips) {
@@ -796,94 +750,7 @@ class MainActivity : AppCompatActivity() {
             PlaybackController.sendAction(this, PlaybackController.ACTION_CANCEL_DOWNLOAD)
             return
         }
-        if (s.engineMode == EngineMode.QWEN_SERVER && s.downloadedLinesInChapter >= ch.chunks.size) {
-            val speaker = PlaybackController.resolvedQwenSpeaker(s)
-            AlertDialog.Builder(this)
-                .setTitle("Chapter Saved Offline")
-                .setMessage("'${ch.title}' (${ch.chunks.size} lines) is already saved on your phone for 0-lag offline listening!")
-                .setPositiveButton("Keep") { d, _ -> d.dismiss() }
-                .setNegativeButton("Delete Offline Audio") { _, _ ->
-                    val removed = BookAudioEngine.deleteQwenChapterDownloads(this, book.id, s.chapterIndex, speaker)
-                    PlaybackController.refreshDownloadCount(this)
-                    Toast.makeText(this, "Deleted $removed offline audio files.", Toast.LENGTH_SHORT).show()
-                }
-                .show()
-            return
-        }
-        if (s.engineMode == EngineMode.QWEN_SERVER && s.qwenServerUrl.isBlank()) {
-            showQwenServerDialog()
-            Toast.makeText(this, "Paste your free Google Colab URL first.", Toast.LENGTH_LONG).show()
-            return
-        }
         PlaybackController.sendAction(this, PlaybackController.ACTION_DOWNLOAD_CHAPTER)
-    }
-
-    private fun showQwenServerDialog() {
-        val s = PlaybackController.state.value
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(8))
-        }
-
-        container.addView(TextView(this).apply {
-            text = "Run Qwen3-TTS 1.7B for FREE on Google Colab (T4 GPU):\n\n1. Open colab.research.google.com → Runtime → T4 GPU\n2. Paste lumina_qwen_colab.py and press Play\n3. Paste the https://xxxx.trycloudflare.com link below:"
-            setTextColor(textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setLineSpacing(dp(2).toFloat(), 1.15f)
-        })
-        container.addView(spacer(10))
-
-        val input = EditText(this).apply {
-            hint = "https://xxxx.trycloudflare.com"
-            setText(s.qwenServerUrl)
-            setTextColor(textPrimary)
-            setHintTextColor(textSecondary)
-            setSingleLine(true)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedRect(cardElevated, dp(10), cardBorderColor)
-        }
-        container.addView(input)
-        container.addView(spacer(8))
-
-        val statusTv = TextView(this).apply {
-            text = "After connecting, tap '↓ Offline' next to any chapter to save it permanently for Airplane Mode listening!"
-            setTextColor(textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-        }
-        container.addView(statusTv)
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Qwen3-TTS Free GPU Server")
-            .setView(container)
-            .setPositiveButton("Save & Use Qwen3") { _, _ ->
-                val url = input.text.toString().trim()
-                PlaybackController.setQwenServerUrl(this, url)
-                PlaybackController.setEngineMode(this, EngineMode.QWEN_SERVER)
-                Toast.makeText(this, "Qwen3 server saved!", Toast.LENGTH_SHORT).show()
-            }
-            .setNeutralButton("Test Connection", null)
-            .setNegativeButton("Close", null)
-            .create()
-
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                val url = input.text.toString().trim()
-                statusTv.text = "Testing connection…"
-                statusTv.setTextColor(accentColor)
-                uiScope.launch {
-                    try {
-                        val msg = BookAudioEngine.testQwenServer(url)
-                        PlaybackController.setQwenServerUrl(this@MainActivity, url)
-                        statusTv.text = "✓ $msg"
-                        statusTv.setTextColor(okColor)
-                    } catch (e: Exception) {
-                        statusTv.text = "Error: ${e.message ?: "Could not connect"}"
-                        statusTv.setTextColor(Color.parseColor("#FF6B6B"))
-                    }
-                }
-            }
-        }
-        dialog.show()
     }
 
     /**
@@ -892,10 +759,6 @@ class MainActivity : AppCompatActivity() {
      */
     private fun showManualVoiceDialog() {
         val s = PlaybackController.state.value
-        if (s.engineMode == EngineMode.QWEN_SERVER) {
-            showQwenVoiceDialog(s)
-            return
-        }
         val isKokoro = s.engineMode == EngineMode.KOKORO
         val activePack = BookAudioEngine.voicePackById(s.activePackId)
 
@@ -1080,53 +943,6 @@ class MainActivity : AppCompatActivity() {
 
         dialog = builder.create()
         dialog?.show()
-    }
-
-    private fun showQwenVoiceDialog(s: ReaderUiState) {
-        val currentSpeaker = PlaybackController.resolvedQwenSpeaker(s)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(6))
-        }
-        root.addView(TextView(this).apply {
-            text = "All 9 Qwen3-TTS voices automatically use emotion prompts matched to your book's genre (${s.currentProfile.genre})!"
-            setTextColor(textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        })
-        root.addView(spacer(8))
-
-        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val listScroll = ScrollView(this).apply {
-            addView(listContainer)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(360))
-        }
-        root.addView(listScroll)
-
-        var dialog: AlertDialog? = null
-        for (voice in BookAudioEngine.qwenVoices) {
-            val isSelected = voice.speakerId.equals(currentSpeaker, ignoreCase = true)
-            listContainer.addView(
-                buildVoiceRow(
-                    title = voice.displayName,
-                    meta = "${voice.accent} · ${voice.gender}  (${voice.speakerId})",
-                    desc = voice.styleHint,
-                    isSelected = isSelected
-                ) {
-                    PlaybackController.setManualQwenSpeaker(this, voice.speakerId)
-                    Toast.makeText(this, "Selected ${voice.shortLabel}", Toast.LENGTH_SHORT).show()
-                    dialog?.dismiss()
-                }
-            )
-            listContainer.addView(spacer(6))
-        }
-
-        dialog = AlertDialog.Builder(this)
-            .setTitle("Pick Qwen3-TTS Voice")
-            .setView(root)
-            .setNeutralButton("Qwen Server") { _, _ -> showQwenServerDialog() }
-            .setNegativeButton("Close", null)
-            .create()
-        dialog.show()
     }
 
     private fun buildVoiceRow(
