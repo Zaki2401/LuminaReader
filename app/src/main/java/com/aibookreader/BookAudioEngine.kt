@@ -3,6 +3,7 @@ package com.aibookreader
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.speech.tts.Voice
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
@@ -34,6 +35,28 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
+enum class EngineMode(val id: String, val label: String) {
+    KOKORO("kokoro", "Kokoro AI"),
+    INSTANT_SYSTEM("system", "Instant Clear");
+
+    companion object {
+        fun fromId(id: String?): EngineMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: INSTANT_SYSTEM
+    }
+}
+
+enum class AccentPreference(val id: String, val label: String) {
+    AUTO("auto", "Auto"),
+    INDIAN("indian", "Indian"),
+    AMERICAN("american", "American"),
+    BRITISH("british", "British");
+
+    companion object {
+        fun fromId(id: String?): AccentPreference =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: AUTO
+    }
+}
+
 data class BookChapter(
     val title: String,
     val chunks: List<String>
@@ -54,28 +77,70 @@ data class VoicePack(
     val description: String,
     val approxSizeLabel: String,
     val url: String,
-    val isMultilingual: Boolean
+    val isMultilingual: Boolean,
+    val isFastInt8: Boolean = false,
+    val isLegacy: Boolean = false
 )
 
 data class KokoroVoiceOption(
     val sid: Int,
-    val name: String,
+    val displayName: String,
+    val rawId: String,
+    val accent: String,   // "Indian", "American", "British", "Spanish", "French", "Italian", "Japanese", "Portuguese", "Chinese"
+    val gender: String,   // "Female", "Male"
     val styleHint: String
-)
+) {
+    val accentGroup: String
+        get() = when (accent) {
+            "Indian", "American", "British" -> accent
+            else -> "Other"
+        }
+
+    val badgeLine: String get() = "$accent · $gender"
+    val shortLabel: String get() = "$displayName ($accent $gender)"
+    val detailLabel: String get() = "$displayName — $accent $gender · $styleHint"
+}
+
+data class SystemVoiceOption(
+    val voiceId: String,
+    val displayName: String,
+    val accent: String,   // "Indian", "American", "British", "Other"
+    val gender: String,   // "Female", "Male", "Neutral"
+    val localeTag: String,
+    val qualityLabel: String,
+    val isNetworkRequired: Boolean
+) {
+    val shortLabel: String get() = "$displayName ($accent $gender)"
+    val detailLabel: String get() {
+        val net = if (isNetworkRequired) " · Online" else " · Offline"
+        return "$displayName — $accent $gender · $qualityLabel$net"
+    }
+}
 
 data class VoiceProfile(
     val genre: String,
     val toneDescription: String,
     val pace: Float,
-    val enSpeakerId: Int,
-    val multiSpeakerId: Int
+    val systemPitch: Float,
+    val prefersFemale: Boolean,
+    val defaultAccent: AccentPreference,
+    // Kokoro English (kokoro-en-v0_19 / kokoro-int8-en-v0_19)
+    val enAmericanSid: Int,
+    val enBritishSid: Int,
+    // Kokoro Multilingual v1.0 (53 voices)
+    val multiIndianSid: Int,
+    val multiAmericanSid: Int,
+    val multiBritishSid: Int
 )
 
 object BookAudioEngine {
 
-    // Shorter chunks keep on-device neural synthesis fast and responsive on phones
-    private const val MAX_CHUNK_CHARS = 380
+    // Smaller chunks (~1-2 sentences) dramatically reduce first-audio latency on mobile CPUs.
+    // Combined with 3-chunk lookahead prefetching, narration plays continuously without gaps.
+    private const val MAX_CHUNK_CHARS = 185
+    private const val FIRST_CHUNK_SOFT_CAP = 130
     private const val PDF_PAGES_PER_CHAPTER = 12
+    const val PREFETCH_AHEAD_COUNT = 3
 
     private val downloadClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -91,62 +156,267 @@ object BookAudioEngine {
 
     // Serializes native ONNX inference so live playback & background prefetch never collide
     private val ttsMutex = Mutex()
+
+    @Volatile
     private var activeTts: OfflineTts? = null
+
+    @Volatile
     private var activePackId: String? = null
 
     /**
      * Downloadable offline Kokoro-82M voice packs.
-     * Internet is used ONLY while downloading a pack; reading is 100% offline afterwards.
+     * INT8 quantized packs are ~2-3x smaller & noticeably faster on Android CPUs.
+     * Legacy FP32 packs remain listed if already downloaded so users never lose them.
      */
     val voicePacks: List<VoicePack> = listOf(
         VoicePack(
+            id = "kokoro-int8-en-v0_19",
+            name = "Kokoro English Fast (INT8 · 11 Voices)",
+            description = "Recommended! ~2-3x faster on phones. Warm American & British narrators.",
+            approxSizeLabel = "~103 MB",
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2",
+            isMultilingual = false,
+            isFastInt8 = true
+        ),
+        VoicePack(
+            id = "kokoro-int8-multi-lang-v1_0",
+            name = "Kokoro Multilingual Fast (INT8 · 53 Voices)",
+            description = "Recommended! Named American, British, Indian/Hindi & world voices. Smaller & faster.",
+            approxSizeLabel = "~132 MB",
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2",
+            isMultilingual = true,
+            isFastInt8 = true
+        ),
+        VoicePack(
             id = "kokoro-en-v0_19",
-            name = "Kokoro English Pack (11 Human Voices)",
-            description = "Warm American & British audiobook narrators. Recommended for English books.",
+            name = "Kokoro English Studio (FP32 · 11 Voices)",
+            description = "Full-size model (slower on budget phones). Kept for compatibility if already downloaded.",
             approxSizeLabel = "~305 MB",
             url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2",
-            isMultilingual = false
+            isMultilingual = false,
+            isLegacy = true
         ),
         VoicePack(
             id = "kokoro-multi-lang-v1_0",
-            name = "Kokoro Multilingual Pack (53+ Voices)",
-            description = "Supports English, Hindi, Spanish, French, Japanese, Chinese & more offline.",
+            name = "Kokoro Multilingual Studio (FP32 · 53 Voices)",
+            description = "Full-size model (slower on phones). Kept for compatibility if already downloaded.",
             approxSizeLabel = "~330 MB",
             url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_0.tar.bz2",
-            isMultilingual = true
+            isMultilingual = true,
+            isLegacy = true
         )
     )
 
     /**
-     * Exact speaker IDs bundled inside kokoro-en-v0_19.tar.bz2.
+     * Exact speaker IDs bundled inside kokoro-en-v0_19 / kokoro-int8-en-v0_19 (0..10).
      */
     val englishVoices: List<KokoroVoiceOption> = listOf(
-        KokoroVoiceOption(0, "af (Blend)", "Smooth, balanced American female"),
-        KokoroVoiceOption(1, "af_bella", "Warm, expressive American female"),
-        KokoroVoiceOption(2, "af_nicole", "Soft, intimate American female"),
-        KokoroVoiceOption(3, "af_sarah", "Clear, friendly American female"),
-        KokoroVoiceOption(4, "af_sky", "Bright, lively American female"),
-        KokoroVoiceOption(5, "am_adam", "Steady, classic American male"),
-        KokoroVoiceOption(6, "am_michael", "Calm, crisp American male"),
-        KokoroVoiceOption(7, "bf_emma", "Polished, natural British female"),
-        KokoroVoiceOption(8, "bf_isabella", "Gentle, literary British female"),
-        KokoroVoiceOption(9, "bm_george", "Rich, deep British male narrator"),
-        KokoroVoiceOption(10, "bm_lewis", "Measured, suspenseful British male")
+        KokoroVoiceOption(0, "Clara", "af", "American", "Female", "Smooth, balanced blend"),
+        KokoroVoiceOption(1, "Bella", "af_bella", "American", "Female", "Warm, expressive storyteller"),
+        KokoroVoiceOption(2, "Nicole", "af_nicole", "American", "Female", "Soft, intimate & gentle"),
+        KokoroVoiceOption(3, "Sarah", "af_sarah", "American", "Female", "Clear, friendly & bright"),
+        KokoroVoiceOption(4, "Sky", "af_sky", "American", "Female", "Lively, cheerful & youthful"),
+        KokoroVoiceOption(5, "Adam", "am_adam", "American", "Male", "Steady, classic audiobook"),
+        KokoroVoiceOption(6, "Michael", "am_michael", "American", "Male", "Calm, crisp & articulate"),
+        KokoroVoiceOption(7, "Emma", "bf_emma", "British", "Female", "Polished, natural narrator"),
+        KokoroVoiceOption(8, "Isabella", "bf_isabella", "British", "Female", "Gentle, literary elegance"),
+        KokoroVoiceOption(9, "George", "bm_george", "British", "Male", "Rich, deep storyteller"),
+        KokoroVoiceOption(10, "Lewis", "bm_lewis", "British", "Male", "Measured, suspenseful tone")
     )
 
     /**
-     * Automatic genre-to-human-voice mapping (100% offline).
+     * Complete official speaker ID mapping (0..52) for kokoro-multi-lang-v1_0 / kokoro-int8-multi-lang-v1_0.
+     * Note: Hindi voices (31-34) carry an Indian accent; they shine on Hindi/Hinglish.
+     * For crystal-clear Indian English on English books, Instant Clear (en-IN) is even sharper & 0-lag!
+     */
+    val multilingualVoices: List<KokoroVoiceOption> = listOf(
+        // American English Female (0..10)
+        KokoroVoiceOption(0, "Alloy", "af_alloy", "American", "Female", "Clear, neutral & crisp"),
+        KokoroVoiceOption(1, "Aoede", "af_aoede", "American", "Female", "Warm, melodic storyteller"),
+        KokoroVoiceOption(2, "Bella", "af_bella", "American", "Female", "Warm, expressive & rich"),
+        KokoroVoiceOption(3, "Heart", "af_heart", "American", "Female", "Signature natural narrator"),
+        KokoroVoiceOption(4, "Jessica", "af_jessica", "American", "Female", "Friendly, conversational"),
+        KokoroVoiceOption(5, "Kore", "af_kore", "American", "Female", "Balanced, calm & smooth"),
+        KokoroVoiceOption(6, "Nicole", "af_nicole", "American", "Female", "Soft, intimate & whispered"),
+        KokoroVoiceOption(7, "Nova", "af_nova", "American", "Female", "Bright, engaging clarity"),
+        KokoroVoiceOption(8, "River", "af_river", "American", "Female", "Relaxed, flowing tone"),
+        KokoroVoiceOption(9, "Sarah", "af_sarah", "American", "Female", "Clear, friendly guide"),
+        KokoroVoiceOption(10, "Sky", "af_sky", "American", "Female", "Lively, playful warmth"),
+        // American English Male (11..19)
+        KokoroVoiceOption(11, "Adam", "am_adam", "American", "Male", "Steady, classic audiobook"),
+        KokoroVoiceOption(12, "Echo", "am_echo", "American", "Male", "Smooth, resonant voice"),
+        KokoroVoiceOption(13, "Eric", "am_eric", "American", "Male", "Clear, articulate narrator"),
+        KokoroVoiceOption(14, "Fenrir", "am_fenrir", "American", "Male", "Bold, dramatic & deep"),
+        KokoroVoiceOption(15, "Liam", "am_liam", "American", "Male", "Natural, warm & friendly"),
+        KokoroVoiceOption(16, "Michael", "am_michael", "American", "Male", "Calm, crisp & steady"),
+        KokoroVoiceOption(17, "Onyx", "am_onyx", "American", "Male", "Deep, authoritative tone"),
+        KokoroVoiceOption(18, "Puck", "am_puck", "American", "Male", "Bright, energetic & lively"),
+        KokoroVoiceOption(19, "Santa", "am_santa", "American", "Male", "Warm, jolly storyteller"),
+        // British English Female (20..23)
+        KokoroVoiceOption(20, "Alice", "bf_alice", "British", "Female", "Clear, refined diction"),
+        KokoroVoiceOption(21, "Emma", "bf_emma", "British", "Female", "Polished, natural narrator"),
+        KokoroVoiceOption(22, "Isabella", "bf_isabella", "British", "Female", "Gentle, literary warmth"),
+        KokoroVoiceOption(23, "Lily", "bf_lily", "British", "Female", "Crisp, expressive voice"),
+        // British English Male (24..27)
+        KokoroVoiceOption(24, "Daniel", "bm_daniel", "British", "Male", "Calm, documentary style"),
+        KokoroVoiceOption(25, "Fable", "bm_fable", "British", "Male", "Expressive storyteller"),
+        KokoroVoiceOption(26, "George", "bm_george", "British", "Male", "Rich, deep classic voice"),
+        KokoroVoiceOption(27, "Lewis", "bm_lewis", "British", "Male", "Measured, suspenseful tone"),
+        // Spanish (28..29)
+        KokoroVoiceOption(28, "Dora", "ef_dora", "Spanish", "Female", "Warm, natural Spanish"),
+        KokoroVoiceOption(29, "Alex", "em_alex", "Spanish", "Male", "Clear, steady Spanish"),
+        // French (30)
+        KokoroVoiceOption(30, "Siwis", "ff_siwis", "French", "Female", "Smooth, elegant French"),
+        // Indian / Hindi (31..34)
+        KokoroVoiceOption(31, "Ananya (Alpha)", "hf_alpha", "Indian", "Female", "Hindi / Indian accent · Clear & gentle"),
+        KokoroVoiceOption(32, "Kavya (Beta)", "hf_beta", "Indian", "Female", "Hindi / Indian accent · Warm & expressive"),
+        KokoroVoiceOption(33, "Aarav (Omega)", "hm_omega", "Indian", "Male", "Hindi / Indian accent · Deep & steady"),
+        KokoroVoiceOption(34, "Rohan (Psi)", "hm_psi", "Indian", "Male", "Hindi / Indian accent · Crisp & clear"),
+        // Italian (35..36)
+        KokoroVoiceOption(35, "Sara", "if_sara", "Italian", "Female", "Bright, melodic Italian"),
+        KokoroVoiceOption(36, "Nicola", "im_nicola", "Italian", "Male", "Warm, classic Italian"),
+        // Japanese (37..41)
+        KokoroVoiceOption(37, "Sakura (Alpha)", "jf_alpha", "Japanese", "Female", "Clear, smooth Japanese"),
+        KokoroVoiceOption(38, "Gongitsune", "jf_gongitsune", "Japanese", "Female", "Gentle storyteller Japanese"),
+        KokoroVoiceOption(39, "Nezumi", "jf_nezumi", "Japanese", "Female", "Soft, light Japanese"),
+        KokoroVoiceOption(40, "Tebukuro", "jf_tebukuro", "Japanese", "Female", "Warm, cozy Japanese"),
+        KokoroVoiceOption(41, "Kumo", "jm_kumo", "Japanese", "Male", "Calm, steady Japanese"),
+        // Portuguese (42..44)
+        KokoroVoiceOption(42, "Dora", "pf_dora", "Portuguese", "Female", "Warm Brazilian Portuguese"),
+        KokoroVoiceOption(43, "Alex", "pm_alex", "Portuguese", "Male", "Clear Brazilian Portuguese"),
+        KokoroVoiceOption(44, "Santa", "pm_santa", "Portuguese", "Male", "Friendly Brazilian Portuguese"),
+        // Chinese (45..52)
+        KokoroVoiceOption(45, "Xiaobei", "zf_xiaobei", "Chinese", "Female", "Bright Mandarin Chinese"),
+        KokoroVoiceOption(46, "Xiaoni", "zf_xiaoni", "Chinese", "Female", "Gentle Mandarin Chinese"),
+        KokoroVoiceOption(47, "Xiaoxiao", "zf_xiaoxiao", "Chinese", "Female", "Natural Mandarin Chinese"),
+        KokoroVoiceOption(48, "Xiaoyi", "zf_xiaoyi", "Chinese", "Female", "Warm Mandarin Chinese"),
+        KokoroVoiceOption(49, "Yunjian", "zm_yunjian", "Chinese", "Male", "Dynamic Mandarin Chinese"),
+        KokoroVoiceOption(50, "Yunxi", "zm_yunxi", "Chinese", "Male", "Clear Mandarin Chinese"),
+        KokoroVoiceOption(51, "Yunxia", "zm_yunxia", "Chinese", "Male", "Youthful Mandarin Chinese"),
+        KokoroVoiceOption(52, "Yunyang", "zm_yunyang", "Chinese", "Male", "News-style Mandarin Chinese")
+    )
+
+    /**
+     * Automatic genre-to-voice mapping with dedicated Indian, American & British presets.
      */
     val genreProfiles: List<VoiceProfile> = listOf(
-        VoiceProfile("Fantasy", "Rich British storyteller with vivid pacing", 0.96f, enSpeakerId = 9, multiSpeakerId = 26),
-        VoiceProfile("Sci-Fi", "Calm, crisp narrator with steady clarity", 0.98f, enSpeakerId = 6, multiSpeakerId = 17),
-        VoiceProfile("Thriller / Mystery", "Deep, tense, measured narrator", 0.93f, enSpeakerId = 10, multiSpeakerId = 27),
-        VoiceProfile("Horror", "Slow, eerie, atmospheric storyteller", 0.88f, enSpeakerId = 10, multiSpeakerId = 27),
-        VoiceProfile("Romance", "Warm, expressive, intimate cadence", 0.95f, enSpeakerId = 1, multiSpeakerId = 3),
-        VoiceProfile("Non-Fiction / Self-Help", "Clear, friendly conversational narrator", 1.02f, enSpeakerId = 3, multiSpeakerId = 9),
-        VoiceProfile("Biography / History", "Grounded documentary storyteller", 0.96f, enSpeakerId = 9, multiSpeakerId = 26),
-        VoiceProfile("Children's", "Bright, playful, lively warmth", 0.96f, enSpeakerId = 4, multiSpeakerId = 10),
-        VoiceProfile("General Fiction", "Polished, natural audiobook narrator", 0.97f, enSpeakerId = 7, multiSpeakerId = 21)
+        VoiceProfile(
+            genre = "Fantasy",
+            toneDescription = "Rich storyteller with vivid pacing",
+            pace = 0.96f,
+            systemPitch = 0.95f,
+            prefersFemale = false,
+            defaultAccent = AccentPreference.BRITISH,
+            enAmericanSid = 5,   // Adam
+            enBritishSid = 9,    // George
+            multiIndianSid = 33, // Aarav (Omega)
+            multiAmericanSid = 14, // Fenrir
+            multiBritishSid = 26 // George
+        ),
+        VoiceProfile(
+            genre = "Sci-Fi",
+            toneDescription = "Calm, crisp narrator with steady clarity",
+            pace = 0.99f,
+            systemPitch = 1.0f,
+            prefersFemale = false,
+            defaultAccent = AccentPreference.AMERICAN,
+            enAmericanSid = 6,   // Michael
+            enBritishSid = 10,   // Lewis
+            multiIndianSid = 34, // Rohan (Psi)
+            multiAmericanSid = 17, // Onyx
+            multiBritishSid = 24 // Daniel
+        ),
+        VoiceProfile(
+            genre = "Thriller / Mystery",
+            toneDescription = "Deep, tense, measured narrator",
+            pace = 0.93f,
+            systemPitch = 0.91f,
+            prefersFemale = false,
+            defaultAccent = AccentPreference.BRITISH,
+            enAmericanSid = 5,   // Adam
+            enBritishSid = 10,   // Lewis
+            multiIndianSid = 33, // Aarav (Omega)
+            multiAmericanSid = 17, // Onyx
+            multiBritishSid = 27 // Lewis
+        ),
+        VoiceProfile(
+            genre = "Horror",
+            toneDescription = "Slow, eerie, atmospheric storyteller",
+            pace = 0.89f,
+            systemPitch = 0.87f,
+            prefersFemale = false,
+            defaultAccent = AccentPreference.BRITISH,
+            enAmericanSid = 5,   // Adam
+            enBritishSid = 10,   // Lewis
+            multiIndianSid = 33, // Aarav (Omega)
+            multiAmericanSid = 14, // Fenrir
+            multiBritishSid = 27 // Lewis
+        ),
+        VoiceProfile(
+            genre = "Romance",
+            toneDescription = "Warm, expressive, intimate cadence",
+            pace = 0.95f,
+            systemPitch = 1.04f,
+            prefersFemale = true,
+            defaultAccent = AccentPreference.AMERICAN,
+            enAmericanSid = 1,   // Bella
+            enBritishSid = 8,    // Isabella
+            multiIndianSid = 32, // Kavya (Beta)
+            multiAmericanSid = 3, // Heart
+            multiBritishSid = 22 // Isabella
+        ),
+        VoiceProfile(
+            genre = "Non-Fiction / Self-Help",
+            toneDescription = "Clear, friendly conversational guide",
+            pace = 1.02f,
+            systemPitch = 1.01f,
+            prefersFemale = true,
+            defaultAccent = AccentPreference.AMERICAN,
+            enAmericanSid = 3,   // Sarah
+            enBritishSid = 7,    // Emma
+            multiIndianSid = 31, // Ananya (Alpha)
+            multiAmericanSid = 9, // Sarah
+            multiBritishSid = 21 // Emma
+        ),
+        VoiceProfile(
+            genre = "Biography / History",
+            toneDescription = "Grounded documentary storyteller",
+            pace = 0.96f,
+            systemPitch = 0.94f,
+            prefersFemale = false,
+            defaultAccent = AccentPreference.BRITISH,
+            enAmericanSid = 6,   // Michael
+            enBritishSid = 9,    // George
+            multiIndianSid = 33, // Aarav (Omega)
+            multiAmericanSid = 11, // Adam
+            multiBritishSid = 26 // George
+        ),
+        VoiceProfile(
+            genre = "Children's",
+            toneDescription = "Bright, playful, lively warmth",
+            pace = 0.97f,
+            systemPitch = 1.08f,
+            prefersFemale = true,
+            defaultAccent = AccentPreference.AMERICAN,
+            enAmericanSid = 4,   // Sky
+            enBritishSid = 7,    // Emma
+            multiIndianSid = 32, // Kavya (Beta)
+            multiAmericanSid = 10, // Sky
+            multiBritishSid = 23 // Lily
+        ),
+        VoiceProfile(
+            genre = "General Fiction",
+            toneDescription = "Polished, natural audiobook narrator",
+            pace = 0.98f,
+            systemPitch = 1.0f,
+            prefersFemale = true,
+            defaultAccent = AccentPreference.AMERICAN,
+            enAmericanSid = 1,   // Bella
+            enBritishSid = 7,    // Emma
+            multiIndianSid = 31, // Ananya (Alpha)
+            multiAmericanSid = 1, // Aoede
+            multiBritishSid = 21 // Emma
+        )
     )
 
     fun profileForGenre(genre: String): VoiceProfile {
@@ -158,13 +428,165 @@ object BookAudioEngine {
         return voicePacks.firstOrNull { it.id == packId } ?: voicePacks.first()
     }
 
-    fun voiceLabelFor(pack: VoicePack, sid: Int): String {
-        return if (!pack.isMultilingual) {
-            englishVoices.firstOrNull { it.sid == sid }?.let { "${it.name} (${it.styleHint})" }
-                ?: "Speaker #$sid"
-        } else {
-            "Voice #$sid"
+    fun kokoroVoicesForPack(pack: VoicePack): List<KokoroVoiceOption> =
+        if (pack.isMultilingual) multilingualVoices else englishVoices
+
+    fun resolveKokoroSpeakerId(
+        pack: VoicePack,
+        profile: VoiceProfile,
+        accent: AccentPreference,
+        manualSid: Int?
+    ): Int {
+        val validVoices = kokoroVoicesForPack(pack)
+        if (manualSid != null && validVoices.any { it.sid == manualSid }) {
+            return manualSid
         }
+        val effectiveAccent = if (accent == AccentPreference.AUTO) profile.defaultAccent else accent
+        return if (pack.isMultilingual) {
+            when (effectiveAccent) {
+                AccentPreference.INDIAN -> profile.multiIndianSid
+                AccentPreference.AMERICAN -> profile.multiAmericanSid
+                AccentPreference.BRITISH -> profile.multiBritishSid
+                AccentPreference.AUTO -> profile.multiAmericanSid
+            }
+        } else {
+            // English-only Kokoro v0.19 has American & British voices
+            when (effectiveAccent) {
+                AccentPreference.BRITISH -> profile.enBritishSid
+                else -> profile.enAmericanSid
+            }
+        }
+    }
+
+    fun kokoroVoiceOption(pack: VoicePack, sid: Int): KokoroVoiceOption? =
+        kokoroVoicesForPack(pack).firstOrNull { it.sid == sid }
+
+    fun voiceLabelFor(pack: VoicePack, sid: Int): String =
+        kokoroVoiceOption(pack, sid)?.shortLabel ?: "Voice $sid"
+
+    // ---- Friendly Naming & Ranking for Built-in Instant Clear Android TTS Voices ----
+
+    private val indianFemaleNames = listOf("Meera", "Ananya", "Priya", "Kavya", "Diya", "Nisha", "Sana", "Riya")
+    private val indianMaleNames = listOf("Arjun", "Aarav", "Vikram", "Rohan", "Kabir", "Dev", "Nikhil", "Siddharth")
+    private val americanFemaleNames = listOf("Aria", "Maya", "Grace", "Chloe", "Hannah", "Claire", "Elena", "Zoe")
+    private val americanMaleNames = listOf("Noah", "Lucas", "Ethan", "Mason", "Logan", "Owen", "Caleb", "Ryan")
+    private val britishFemaleNames = listOf("Charlotte", "Olivia", "Amelia", "Sophie", "Emily", "Eleanor")
+    private val britishMaleNames = listOf("Arthur", "Oliver", "James", "Henry", "Edward", "William")
+
+    fun buildSystemVoiceOptions(rawVoices: Collection<Voice>): List<SystemVoiceOption> {
+        val counters = mutableMapOf<String, Int>()
+
+        val relevant = rawVoices.filter { v ->
+            val lang = v.locale?.language?.lowercase(Locale.US).orEmpty()
+            val country = v.locale?.country?.uppercase(Locale.US).orEmpty()
+            lang == "en" || (lang == "hi" && country == "IN")
+        }.sortedWith(
+            compareBy<Voice>(
+                {
+                    val l = it.locale?.language?.lowercase(Locale.US).orEmpty()
+                    val c = it.locale?.country?.uppercase(Locale.US).orEmpty()
+                    when {
+                        l == "en" && c == "IN" -> 0
+                        l == "en" && c == "US" -> 1
+                        l == "en" && c == "GB" -> 2
+                        l == "en" -> 3
+                        else -> 4
+                    }
+                },
+                { it.isNetworkConnectionRequired },
+                { -it.quality },
+                { it.name }
+            )
+        )
+
+        return relevant.map { voice ->
+            val lang = voice.locale?.language?.lowercase(Locale.US).orEmpty()
+            val country = voice.locale?.country?.uppercase(Locale.US).orEmpty()
+            val accent = when {
+                country == "IN" -> if (lang == "hi") "Indian (Hindi)" else "Indian"
+                country == "US" -> "American"
+                country == "GB" -> "British"
+                else -> voice.locale?.displayCountry?.ifBlank { "English" } ?: "English"
+            }
+
+            val lowerName = voice.name.lowercase(Locale.US)
+            val gender = inferGender(voice)
+            val bucketKey = "$accent|$gender"
+            val idx = counters.getOrDefault(bucketKey, 0)
+            counters[bucketKey] = idx + 1
+
+            val friendlyBase = when {
+                country == "IN" && gender == "Female" -> indianFemaleNames.getOrElse(idx) { "Indian Voice ${idx + 1}" }
+                country == "IN" && gender == "Male" -> indianMaleNames.getOrElse(idx) { "Indian Voice ${idx + 1}" }
+                country == "US" && gender == "Female" -> americanFemaleNames.getOrElse(idx) { "US Voice ${idx + 1}" }
+                country == "US" && gender == "Male" -> americanMaleNames.getOrElse(idx) { "US Voice ${idx + 1}" }
+                country == "GB" && gender == "Female" -> britishFemaleNames.getOrElse(idx) { "UK Voice ${idx + 1}" }
+                country == "GB" && gender == "Male" -> britishMaleNames.getOrElse(idx) { "UK Voice ${idx + 1}" }
+                else -> "Narrator ${idx + 1}"
+            }
+
+            val styleSuffix = when {
+                lowerName.contains("local") -> "Offline HD"
+                voice.quality >= Voice.QUALITY_VERY_HIGH -> "Studio HD"
+                voice.quality >= Voice.QUALITY_HIGH -> "Clear HD"
+                else -> "Standard"
+            }
+
+            SystemVoiceOption(
+                voiceId = voice.name,
+                displayName = friendlyBase,
+                accent = accent,
+                gender = gender,
+                localeTag = voice.locale?.toLanguageTag() ?: "en-US",
+                qualityLabel = styleSuffix,
+                isNetworkRequired = voice.isNetworkConnectionRequired
+            )
+        }
+    }
+
+    private fun inferGender(voice: Voice): String {
+        val features = try { voice.features?.map { it.lowercase(Locale.US) } ?: emptyList() } catch (_: Exception) { emptyList() }
+        val name = voice.name.lowercase(Locale.US)
+        if (features.any { it.contains("female") } || name.contains("female")) return "Female"
+        if (features.any { it.contains("male") } || name.contains("male")) return "Male"
+
+        // Common Google TTS voice code hints (e.g., en-in-x-enc, end, ene, ahp, ahd, en-us-x-sfg, tpd)
+        val femaleHints = listOf("-enc-", "-ene-", "-ahp-", "-sfg-", "-tpf-", "-iom-", "-fis-", "-gba-", "-gbc-", "-rjs-")
+        val maleHints = listOf("-end-", "-ahd-", "-enc-network", "-tpd-", "-tpc-", "-iol-", "-gbb-", "-gbd-", "-sfb-")
+        val padded = "$name-"
+        return when {
+            femaleHints.any { padded.contains(it) } -> "Female"
+            maleHints.any { padded.contains(it) } -> "Male"
+            else -> if (kotlin.math.abs(name.hashCode()) % 2 == 0) "Female" else "Male"
+        }
+    }
+
+    fun pickSystemVoiceForProfile(
+        options: List<SystemVoiceOption>,
+        profile: VoiceProfile,
+        accent: AccentPreference,
+        manualVoiceId: String?
+    ): SystemVoiceOption? {
+        if (options.isEmpty()) return null
+        if (!manualVoiceId.isNullOrBlank()) {
+            options.firstOrNull { it.voiceId == manualVoiceId }?.let { return it }
+        }
+        val effectiveAccent = if (accent == AccentPreference.AUTO) profile.defaultAccent else accent
+        val targetAccent = when (effectiveAccent) {
+            AccentPreference.INDIAN -> "Indian"
+            AccentPreference.AMERICAN -> "American"
+            AccentPreference.BRITISH -> "British"
+            AccentPreference.AUTO -> "American"
+        }
+        val targetGender = if (profile.prefersFemale) "Female" else "Male"
+
+        return options.firstOrNull { it.accent == targetAccent && it.gender == targetGender && !it.isNetworkRequired }
+            ?: options.firstOrNull { it.accent == targetAccent && !it.isNetworkRequired }
+            ?: options.firstOrNull { it.accent == targetAccent && it.gender == targetGender }
+            ?: options.firstOrNull { it.accent == targetAccent }
+            ?: options.firstOrNull { !it.isNetworkRequired && it.gender == targetGender }
+            ?: options.firstOrNull { !it.isNetworkRequired }
+            ?: options.first()
     }
 
     // ---- Voice Pack Storage, Download & Extraction (only network code in the app) ----
@@ -186,6 +608,17 @@ object BookAudioEngine {
 
     fun installedPackIds(context: Context): List<String> =
         voicePacks.filter { isPackInstalled(context, it.id) }.map { it.id }
+
+    fun bestInstalledPackId(context: Context, preferredPackId: String?): String? {
+        if (!preferredPackId.isNullOrBlank() && isPackInstalled(context, preferredPackId)) {
+            return preferredPackId
+        }
+        val installed = installedPackIds(context)
+        // Prefer fast INT8 multilingual, then INT8 English, then anything installed
+        return installed.firstOrNull { it == "kokoro-int8-multi-lang-v1_0" }
+            ?: installed.firstOrNull { it == "kokoro-int8-en-v0_19" }
+            ?: installed.firstOrNull()
+    }
 
     suspend fun downloadAndInstallPack(
         context: Context,
@@ -246,7 +679,6 @@ object BookAudioEngine {
             extractTarBz2(tempArchive, stagingDir)
             tempArchive.delete()
 
-            // Verify required files extracted cleanly before replacing finalDir
             val ok = (findFile(stagingDir, "model.int8.onnx") != null || findFile(stagingDir, "model.onnx") != null) &&
                 findFile(stagingDir, "voices.bin") != null &&
                 findFile(stagingDir, "tokens.txt") != null
@@ -297,7 +729,6 @@ object BookAudioEngine {
                     var entry = tarIn.nextEntry
                     while (entry != null) {
                         val rawName = entry.name.replace('\\', '/').removePrefix("./").trimStart('/')
-                        // Strip top-level folder prefix (e.g., "kokoro-en-v0_19/")
                         val stripped = rawName.substringAfter('/', rawName)
                         if (stripped.isNotBlank() && !stripped.endsWith("/")) {
                             val outFile = File(targetDir, stripped)
@@ -335,7 +766,7 @@ object BookAudioEngine {
 
         val dir = packDir(context, pack.id)
         if (!isPackInstalled(context, pack.id)) {
-            error("Voice pack '${pack.name}' is not downloaded yet. Tap 🎙 Voice Packs to download it once.")
+            error("Voice pack '${pack.name}' is not downloaded yet. Tap Voice Packs to download it once.")
         }
 
         val modelFile = findFile(dir, "model.int8.onnx")
@@ -346,7 +777,6 @@ object BookAudioEngine {
         val espeakDir = findDir(dir, "espeak-ng-data")?.absolutePath.orEmpty()
         val dictDir = findDir(dir, "dict")?.absolutePath.orEmpty()
 
-        // Include any lexicon*.txt files inside the pack (required by multilingual Kokoro v1.0)
         val lexicons = dir.walkTopDown()
             .filter { it.isFile && it.name.startsWith("lexicon") && it.name.endsWith(".txt") }
             .map { it.absolutePath }
@@ -382,7 +812,42 @@ object BookAudioEngine {
     }
 
     /**
+     * Pre-warms the Kokoro ONNX model in the background so tapping Play starts fast.
+     */
+    suspend fun warmUpEngine(context: Context, packId: String) = withContext(Dispatchers.IO) {
+        if (!isPackInstalled(context, packId)) return@withContext
+        val pack = voicePackById(packId)
+        ttsMutex.withLock {
+            ensureEngineLoadedLocked(context, pack)
+        }
+    }
+
+    fun isCachedChunk(
+        context: Context,
+        text: String,
+        profile: VoiceProfile,
+        packId: String,
+        resolvedSid: Int
+    ): Boolean {
+        val cacheFile = chunkCacheFile(context, text, profile, packId, resolvedSid)
+        return cacheFile.exists() && cacheFile.length() > 128
+    }
+
+    private fun chunkCacheFile(
+        context: Context,
+        text: String,
+        profile: VoiceProfile,
+        packId: String,
+        resolvedSid: Int
+    ): File {
+        val cacheDir = File(context.cacheDir, "tts_cache").apply { mkdirs() }
+        val cacheKey = sha256("kokoro2|$packId|$resolvedSid|${profile.pace}|$text")
+        return File(cacheDir, "$cacheKey.wav")
+    }
+
+    /**
      * Generates a natural offline WAV clip using the installed Kokoro-82M model.
+     * Uses atomic temp-file writes so interrupted synthesis never leaves corrupt audio.
      * Returns Pair(audioFile, wasFromCache).
      */
     suspend fun synthesizeChunkOffline(
@@ -390,17 +855,16 @@ object BookAudioEngine {
         text: String,
         profile: VoiceProfile,
         packId: String,
-        speakerOverride: Int?
+        resolvedSid: Int
     ): Pair<File, Boolean> = withContext(Dispatchers.IO) {
         val pack = voicePackById(packId)
-        val sid = speakerOverride ?: if (pack.isMultilingual) profile.multiSpeakerId else profile.enSpeakerId
-        val cacheDir = File(context.cacheDir, "tts_cache").apply { mkdirs() }
-        val cacheKey = sha256("kokoro|${pack.id}|$sid|${profile.pace}|$text")
-        val outFile = File(cacheDir, "$cacheKey.wav")
+        val outFile = chunkCacheFile(context, text, profile, pack.id, resolvedSid)
 
         if (outFile.exists() && outFile.length() > 128) {
             return@withContext outFile to true
         }
+
+        val tmpFile = File(outFile.parentFile, "${outFile.name}.tmp")
 
         ttsMutex.withLock {
             // Re-check cache in case prefetch finished while waiting for mutex
@@ -411,21 +875,31 @@ object BookAudioEngine {
             val engine = ensureEngineLoadedLocked(context, pack)
             val audio = engine.generate(
                 text = text,
-                sid = sid,
+                sid = resolvedSid,
                 speed = profile.pace.coerceIn(0.75f, 1.25f)
             )
             if (audio.samples.isEmpty()) {
-                error("Offline voice engine produced empty audio for this paragraph.")
+                error("Offline voice engine produced empty audio for this sentence.")
             }
 
-            val saved = try {
-                audio.save(outFile.absolutePath)
-            } catch (_: Exception) {
-                false
-            }
-            if (!saved || !outFile.exists() || outFile.length() <= 44) {
-                val wavBytes = floatsToWav(audio.samples, audio.sampleRate)
-                outFile.writeBytes(wavBytes)
+            try {
+                if (tmpFile.exists()) tmpFile.delete()
+                val saved = try {
+                    audio.save(tmpFile.absolutePath)
+                } catch (_: Exception) {
+                    false
+                }
+                if (!saved || !tmpFile.exists() || tmpFile.length() <= 44) {
+                    tmpFile.writeBytes(floatsToWav(audio.samples, audio.sampleRate))
+                }
+                if (outFile.exists()) outFile.delete()
+                if (!tmpFile.renameTo(outFile)) {
+                    tmpFile.copyTo(outFile, overwrite = true)
+                    tmpFile.delete()
+                }
+            } catch (e: Exception) {
+                tmpFile.delete()
+                throw e
             }
             outFile to false
         }
@@ -575,7 +1049,7 @@ object BookAudioEngine {
 
         if (chapters.isEmpty()) error("No readable chapters were found inside this EPUB.")
 
-        val id = sha256("epub|$bookTitle|${chapters.size}|${chapters.first().chunks.firstOrNull().orEmpty()}").take(16)
+        val id = sha256("epub2|$bookTitle|${chapters.size}|${chapters.first().chunks.firstOrNull().orEmpty()}").take(16)
         return ParsedBook(
             id = id,
             title = bookTitle,
@@ -631,7 +1105,7 @@ object BookAudioEngine {
             error("No readable text found. This PDF may be scanned images (OCR is required).")
         }
 
-        val id = sha256("pdf|$bookTitle|${chapters.size}|${chapters.first().chunks.firstOrNull().orEmpty()}").take(16)
+        val id = sha256("pdf2|$bookTitle|${chapters.size}|${chapters.first().chunks.firstOrNull().orEmpty()}").take(16)
         return ParsedBook(
             id = id,
             title = bookTitle,
@@ -641,7 +1115,7 @@ object BookAudioEngine {
     }
 
     /**
-     * 100% offline weighted genre detector — matches the right Kokoro narrator voice automatically.
+     * 100% offline weighted genre detector — matches the right narrator profile automatically.
      */
     fun detectGenreOffline(book: ParsedBook): VoiceProfile {
         val text = (book.title + " " + book.sampleText).lowercase(Locale.US)
@@ -716,10 +1190,16 @@ object BookAudioEngine {
             .trim()
     }
 
+    /**
+     * Splits text into snappy, natural 1-2 sentence chunks so voice synthesis starts fast
+     * and stays seamlessly prefetched ahead of playback.
+     */
     private fun chunkBySentences(text: String): List<String> {
         val paragraphs = text.split(Regex("\\n\\n+"))
         val chunks = mutableListOf<String>()
         val current = StringBuilder()
+
+        fun capForCurrentChunk(): Int = if (chunks.isEmpty()) FIRST_CHUNK_SOFT_CAP else MAX_CHUNK_CHARS
 
         fun flush() {
             val s = current.toString().trim()
@@ -728,37 +1208,47 @@ object BookAudioEngine {
         }
 
         for (para in paragraphs) {
-            val sentences = para.trim().split(Regex("(?<=[.!?])\\s+"))
+            val sentences = para.trim().split(Regex("(?<=[.!?।])\\s+"))
             for (rawSentence in sentences) {
                 val sentence = rawSentence.trim()
                 if (sentence.isEmpty()) continue
+                val maxLen = capForCurrentChunk()
 
-                if (sentence.length > MAX_CHUNK_CHARS) {
+                if (sentence.length > maxLen) {
+                    // Prefer splitting long sentences on commas/semicolons for natural phrasing
                     var start = 0
                     while (start < sentence.length) {
-                        var end = minOf(start + MAX_CHUNK_CHARS, sentence.length)
+                        val remainingCap = capForCurrentChunk()
+                        var end = minOf(start + remainingCap, sentence.length)
                         if (end < sentence.length) {
-                            val space = sentence.lastIndexOf(' ', end)
-                            if (space > start) end = space
+                            val clauseBreak = sentence.lastIndexOfAny(charArrayOf(';', ',', '—', ':'), end)
+                            if (clauseBreak > start + 45) {
+                                end = clauseBreak + 1
+                            } else {
+                                val space = sentence.lastIndexOf(' ', end)
+                                if (space > start) end = space
+                            }
                         }
                         val part = sentence.substring(start, end).trim()
                         if (part.isNotEmpty()) {
-                            if (current.isNotEmpty() && current.length + part.length + 1 > MAX_CHUNK_CHARS) flush()
+                            if (current.isNotEmpty() && current.length + part.length + 1 > capForCurrentChunk()) flush()
                             if (current.isNotEmpty()) current.append(' ')
                             current.append(part)
                             flush()
                         }
-                        start = end + 1
+                        start = end
+                        while (start < sentence.length && sentence[start].isWhitespace()) start++
                     }
                 } else {
-                    if (current.isNotEmpty() && current.length + sentence.length + 1 > MAX_CHUNK_CHARS) {
+                    if (current.isNotEmpty() && current.length + sentence.length + 1 > maxLen) {
                         flush()
                     }
                     if (current.isNotEmpty()) current.append(' ')
                     current.append(sentence)
+                    if (current.length >= (maxLen * 0.72).toInt()) flush()
                 }
             }
-            if (current.length > MAX_CHUNK_CHARS * 0.65) flush()
+            if (current.isNotEmpty()) flush()
         }
         flush()
         return chunks
