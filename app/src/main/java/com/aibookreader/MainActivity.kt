@@ -1,13 +1,11 @@
 package com.aibookreader
 
-import android.content.Context
-import android.content.SharedPreferences
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.media.PlaybackParams
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -16,8 +14,8 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.widget.Button
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -27,21 +25,22 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import java.io.File
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
     private val bgColor = Color.parseColor("#121217")
     private val cardColor = Color.parseColor("#1D1D26")
+    private val cardElevated = Color.parseColor("#262633")
     private val cardBorderColor = Color.parseColor("#2E2E3D")
     private val accentColor = Color.parseColor("#F5A623")
     private val accentDarkColor = Color.parseColor("#1A1308")
@@ -50,25 +49,18 @@ class MainActivity : AppCompatActivity() {
     private val textSecondary = Color.parseColor("#A4A4BA")
 
     private val uiScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private lateinit var prefs: SharedPreferences
 
-    private var currentBook: ParsedBook? = null
-    private var currentProfile: VoiceProfile = BookAudioEngine.profileForGenre("General Fiction")
-    private var manualSpeakerId: Int? = null
-    private var chapterIndex = 0
-    private var chunkIndex = 0
-    private var isPlaying = false
-    private var isPausedMidChunk = false
-
-    private var mediaPlayer: MediaPlayer? = null
-    private var activePlaybackJob: Job? = null
-    private var prefetchJob: Job? = null
     private var isDownloadingPack = false
+    private var userIsSeeking = false
+    private var lastRenderedBookId: String? = null
+    private var lastRenderedChapter = -1
+    private var lastRenderedChunk = -1
 
     // UI references
     private lateinit var tvBookTitle: TextView
     private lateinit var tvPackStatus: TextView
     private lateinit var tvGenreBadge: TextView
+    private lateinit var tvVoiceBadge: TextView
     private lateinit var tvVoiceDesc: TextView
     private lateinit var btnChapter: TextView
     private lateinit var tvExcerpt: TextView
@@ -79,6 +71,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPrev: Button
     private lateinit var btnNext: Button
     private lateinit var btnSpeed: TextView
+    private lateinit var btnEngineInstant: TextView
+    private lateinit var btnEngineKokoro: TextView
+    private val accentChips = mutableMapOf<AccentPreference, TextView>()
 
     private val speedSteps = listOf(0.8f, 0.9f, 1.0f, 1.1f, 1.25f, 1.5f)
 
@@ -86,48 +81,61 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) loadBookFromUri(uri)
     }
 
+    private val notificationPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) {
+            Toast.makeText(
+                this,
+                "Enable notifications to show lock-screen player controls.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        prefs = getSharedPreferences("lumina_offline", Context.MODE_PRIVATE)
+        PlaybackController.loadPrefsIntoState(this)
         setContentView(buildUi())
-        refreshControls()
+        requestNotificationPermissionIfNeeded()
 
-        if (BookAudioEngine.installedPackIds(this).isEmpty()) {
-            tvStatus.text = "Tap 'Voice Packs' once to download an offline Kokoro voice pack."
-        } else {
-            tvStatus.text = "100% offline mode ready — no internet needed to read."
+        // Ensure service starts so built-in Indian/American TTS voice list loads immediately
+        PlaybackController.sendAction(this, PlaybackController.ACTION_SYNC_STATE)
+
+        // Observe live service state so UI, notification shade & lock screen stay 100% in sync
+        uiScope.launch {
+            PlaybackController.state.collectLatest { state ->
+                renderState(state)
+            }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        stopAndResetAudio(resetPausedFlag = true)
-        BookAudioEngine.releaseTts()
+        // Do NOT stop BookPlaybackService here — keeps audio & lock-screen controls alive!
         uiScope.cancel()
     }
 
-    private fun activePackId(): String {
-        val saved = prefs.getString("active_pack_id", BookAudioEngine.voicePacks.first().id)
-            ?: BookAudioEngine.voicePacks.first().id
-        return if (BookAudioEngine.isPackInstalled(this, saved)) {
-            saved
-        } else {
-            BookAudioEngine.installedPackIds(this).firstOrNull() ?: saved
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
     }
-
-    private fun playbackSpeed(): Float = prefs.getFloat("speed", 1.0f)
 
     private fun buildUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bgColor)
-            setPadding(dp(18), dp(14), dp(18), dp(18))
+            setPadding(dp(16), dp(12), dp(16), dp(16))
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(dp(18) + bars.left, dp(12) + bars.top, dp(18) + bars.right, dp(16) + bars.bottom)
+            v.setPadding(dp(16) + bars.left, dp(10) + bars.top, dp(16) + bars.right, dp(14) + bars.bottom)
             insets
         }
 
@@ -143,59 +151,154 @@ class MainActivity : AppCompatActivity() {
         titleCol.addView(TextView(this).apply {
             text = "Lumina Reader"
             setTextColor(textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         })
         titleCol.addView(TextView(this).apply {
-            text = "100% Offline Kokoro AI Voices"
+            text = "Offline AI & Clear Indian / US Voices"
             setTextColor(textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         })
         header.addView(titleCol)
 
         val btnPacks = TextView(this).apply {
             text = "Voice Packs"
             setTextColor(textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(dp(11), dp(7), dp(11), dp(7))
             background = roundedRect(cardColor, dp(14), cardBorderColor)
             setOnClickListener { showVoicePacksDialog() }
         }
         header.addView(btnPacks)
         root.addView(header)
-        root.addView(spacer(10))
+        root.addView(spacer(8))
 
-        // ---- Offline Voice Pack Banner ----
+        // ---- Status Banner ----
         tvPackStatus = TextView(this).apply {
-            text = "Offline voice pack: Checking…"
+            text = "Checking voice engines…"
             setTextColor(textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
             background = roundedRect(cardColor, dp(10), cardBorderColor)
             setOnClickListener { showVoicePacksDialog() }
         }
         root.addView(tvPackStatus)
-        root.addView(spacer(12))
+        root.addView(spacer(10))
 
-        // ---- Book Info Card ----
+        // ---- Book & Voice Control Card ----
         val bookCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             background = roundedRect(cardColor, dp(16), cardBorderColor)
         }
 
+        val topBookRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         tvBookTitle = TextView(this).apply {
             text = "No book loaded yet"
             setTextColor(textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            maxLines = 2
+            maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        bookCard.addView(tvBookTitle)
+        topBookRow.addView(tvBookTitle)
+        topBookRow.addView(hSpacer(8))
+
+        val uploadBtn = TextView(this).apply {
+            text = "Open Book"
+            setTextColor(accentDarkColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            background = roundedRect(accentColor, dp(12), Color.TRANSPARENT)
+            setOnClickListener {
+                openBookLauncher.launch(arrayOf("application/epub+zip", "application/pdf", "*/*"))
+            }
+        }
+        topBookRow.addView(uploadBtn)
+        bookCard.addView(topBookRow)
+        bookCard.addView(spacer(10))
+
+        // ---- Engine Mode Switcher ----
+        val engineRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        btnEngineInstant = TextView(this).apply {
+            text = "Instant Clear (0-lag)"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            setOnClickListener { PlaybackController.setEngineMode(this@MainActivity, EngineMode.INSTANT_SYSTEM) }
+        }
+        btnEngineKokoro = TextView(this).apply {
+            text = "Kokoro AI (Offline)"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            setOnClickListener {
+                if (BookAudioEngine.installedPackIds(this@MainActivity).isEmpty()) {
+                    showVoicePacksDialog()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Download a fast INT8 Kokoro pack once to use Kokoro AI.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    PlaybackController.setEngineMode(this@MainActivity, EngineMode.KOKORO)
+                }
+            }
+        }
+        engineRow.addView(btnEngineInstant, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        engineRow.addView(hSpacer(8))
+        engineRow.addView(btnEngineKokoro, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bookCard.addView(engineRow)
         bookCard.addView(spacer(8))
 
+        // ---- Accent Quick Selector (Indian / American / British / Auto) ----
+        val accentScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val accentRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        accentRow.addView(TextView(this).apply {
+            text = "Accent: "
+            setTextColor(textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        })
+        for (pref in listOf(
+            AccentPreference.INDIAN,
+            AccentPreference.AMERICAN,
+            AccentPreference.BRITISH,
+            AccentPreference.AUTO
+        )) {
+            val chip = TextView(this).apply {
+                text = pref.label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setPadding(dp(11), dp(5), dp(11), dp(5))
+                setOnClickListener {
+                    PlaybackController.setAccentPreference(this@MainActivity, pref)
+                }
+            }
+            accentChips[pref] = chip
+            accentRow.addView(chip)
+            accentRow.addView(hSpacer(6))
+        }
+        accentScroll.addView(accentRow)
+        bookCard.addView(accentScroll)
+        bookCard.addView(spacer(9))
+
+        // ---- Genre & Voice Badges ----
         val badgeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -203,64 +306,61 @@ class MainActivity : AppCompatActivity() {
         tvGenreBadge = TextView(this).apply {
             text = "Genre: Auto"
             setTextColor(accentDarkColor)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
             background = roundedRect(accentColor, dp(12), Color.TRANSPARENT)
-            setOnClickListener { showGenreOrVoiceDialog() }
+            setOnClickListener { showGenreDialog() }
         }
         badgeRow.addView(tvGenreBadge)
+        badgeRow.addView(hSpacer(8))
 
-        badgeRow.addView(TextView(this).apply {
-            text = "  Tap to change genre / voice"
-            setTextColor(textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setOnClickListener { showGenreOrVoiceDialog() }
-        })
+        tvVoiceBadge = TextView(this).apply {
+            text = "Voice: Auto  ▾"
+            setTextColor(textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = roundedRect(cardElevated, dp(12), cardBorderColor)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { showManualVoiceDialog() }
+        }
+        badgeRow.addView(tvVoiceBadge)
         bookCard.addView(badgeRow)
-        bookCard.addView(spacer(6))
+        bookCard.addView(spacer(5))
 
         tvVoiceDesc = TextView(this).apply {
-            text = "Upload an EPUB or PDF — genre detection and AI narration run completely offline."
+            text = "Tap Genre to auto-match narrator, or Voice to pick a speaker instantly."
             setTextColor(textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setLineSpacing(dp(2).toFloat(), 1.1f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
         }
         bookCard.addView(tvVoiceDesc)
-        bookCard.addView(spacer(12))
 
-        val uploadBtn = Button(this).apply {
-            text = "Upload EPUB or PDF"
-            isAllCaps = false
-            setTextColor(accentDarkColor)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            background = roundedRect(accentColor, dp(12), Color.TRANSPARENT)
-            setOnClickListener {
-                openBookLauncher.launch(arrayOf("application/epub+zip", "application/pdf", "*/*"))
-            }
-        }
-        bookCard.addView(uploadBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)))
         root.addView(bookCard)
-        root.addView(spacer(12))
+        root.addView(spacer(10))
 
         // ---- Chapter Row ----
         btnChapter = TextView(this).apply {
             text = "Chapter: —"
             setTextColor(textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(14), dp(9), dp(14), dp(9))
             background = roundedRect(cardColor, dp(12), cardBorderColor)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setOnClickListener { showChapterDialog() }
         }
         root.addView(btnChapter)
-        root.addView(spacer(12))
+        root.addView(spacer(10))
 
         // ---- Live Excerpt Reader Card ----
         val readerCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             background = roundedRect(cardColor, dp(16), cardBorderColor)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -268,7 +368,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
         tvExcerpt = TextView(this).apply {
-            text = "How this offline reader works:\n\n1. Tap 'Voice Packs' once on Wi-Fi to download the human-like Kokoro-82M voice pack.\n\n2. Turn off internet anytime — EPUB/PDF reading, genre detection, and voice synthesis all run 100% locally on your phone.\n\n3. Generated paragraphs are cached locally and the next paragraph pre-generates while you listen."
+            text = "Welcome to Lumina Reader!\n\n• Instant Clear (0-lag): Crystal-clear Indian English & American English voices that play immediately with zero waiting and zero downloads.\n\n• Kokoro AI (Offline): Fast INT8 neural voices with 3-sentence background prefetching & smooth gapless transitions.\n\n• Lock Screen & Notification Player: Control Play/Pause, Previous, and Next directly from your notification shade or lock screen.\n\nTap 'Open Book' above to load an EPUB or PDF."
             setTextColor(textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setLineSpacing(dp(4).toFloat(), 1.25f)
@@ -276,7 +376,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(tvExcerpt)
         readerCard.addView(scroll)
         root.addView(readerCard)
-        root.addView(spacer(12))
+        root.addView(spacer(10))
 
         // ---- Progress + Status ----
         val metaRow = LinearLayout(this).apply {
@@ -305,22 +405,30 @@ class MainActivity : AppCompatActivity() {
         seekBar = SeekBar(this).apply {
             isEnabled = false
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {}
-                override fun onStartTrackingTouch(bar: SeekBar?) {}
+                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        val ch = PlaybackController.state.value.book?.chapters?.getOrNull(
+                            PlaybackController.state.value.chapterIndex
+                        )
+                        if (ch != null) {
+                            tvChunkCounter.text = "${progress + 1} / ${ch.chunks.size}"
+                        }
+                    }
+                }
+
+                override fun onStartTrackingTouch(bar: SeekBar?) {
+                    userIsSeeking = true
+                }
+
                 override fun onStopTrackingTouch(bar: SeekBar?) {
-                    val book = currentBook ?: return
-                    val maxIdx = (book.chapters[chapterIndex].chunks.size - 1).coerceAtLeast(0)
-                    chunkIndex = (bar?.progress ?: 0).coerceIn(0, maxIdx)
-                    saveBookProgress()
-                    val resume = isPlaying
-                    stopAndResetAudio(resetPausedFlag = true)
-                    refreshControls()
-                    if (resume) playCurrentChunk()
+                    userIsSeeking = false
+                    val progress = bar?.progress ?: 0
+                    PlaybackController.seekToChunk(this@MainActivity, progress)
                 }
             })
         }
         root.addView(seekBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        root.addView(spacer(8))
+        root.addView(spacer(6))
 
         // ---- Transport Controls ----
         val controls = LinearLayout(this).apply {
@@ -329,7 +437,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnSpeed = TextView(this).apply {
-            text = formatSpeed(playbackSpeed())
+            text = "1x"
             setTextColor(textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
@@ -345,7 +453,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             background = roundedRect(cardColor, dp(26), cardBorderColor)
-            setOnClickListener { moveChunk(-1) }
+            setOnClickListener { PlaybackController.sendAction(this@MainActivity, PlaybackController.ACTION_PREV) }
         }
         controls.addView(btnPrev, LinearLayout.LayoutParams(dp(56), dp(56)))
         controls.addView(hSpacer(14))
@@ -355,7 +463,22 @@ class MainActivity : AppCompatActivity() {
             setTextColor(accentDarkColor)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             background = roundedRect(accentColor, dp(34), Color.TRANSPARENT)
-            setOnClickListener { togglePlayPause() }
+            setOnClickListener {
+                if (PlaybackController.state.value.book == null) {
+                    Toast.makeText(this@MainActivity, "Tap 'Open Book' to choose an EPUB or PDF first.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val s = PlaybackController.state.value
+                if (s.engineMode == EngineMode.KOKORO && BookAudioEngine.installedPackIds(this@MainActivity).isEmpty()) {
+                    PlaybackController.setEngineMode(this@MainActivity, EngineMode.INSTANT_SYSTEM)
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Using Instant Clear voice — download Kokoro anytime from Voice Packs.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                PlaybackController.sendAction(this@MainActivity, PlaybackController.ACTION_PLAY_PAUSE)
+            }
         }
         controls.addView(btnPlayPause, LinearLayout.LayoutParams(dp(72), dp(72)))
         controls.addView(hSpacer(14))
@@ -365,7 +488,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             background = roundedRect(cardColor, dp(26), cardBorderColor)
-            setOnClickListener { moveChunk(1) }
+            setOnClickListener { PlaybackController.sendAction(this@MainActivity, PlaybackController.ACTION_NEXT) }
         }
         controls.addView(btnNext, LinearLayout.LayoutParams(dp(56), dp(56)))
         controls.addView(hSpacer(58))
@@ -374,278 +497,60 @@ class MainActivity : AppCompatActivity() {
         return root
     }
 
-    private fun loadBookFromUri(uri: Uri) {
-        stopAndResetAudio(resetPausedFlag = true)
-        tvStatus.text = "Reading book file offline…"
-        tvExcerpt.text = "Extracting clean chapters and paragraphs…"
-
-        uiScope.launch {
-            try {
-                val parsed = BookAudioEngine.parseBook(this@MainActivity, uri)
-                currentBook = parsed
-
-                val savedGenre = prefs.getString("book_${parsed.id}_genre", null)
-                val savedSid = prefs.getInt("book_${parsed.id}_sid", -1)
-                chapterIndex = prefs.getInt("book_${parsed.id}_chapter", 0).coerceIn(0, parsed.chapters.lastIndex)
-                chunkIndex = prefs.getInt("book_${parsed.id}_chunk", 0)
-                    .coerceIn(0, parsed.chapters[chapterIndex].chunks.lastIndex)
-                manualSpeakerId = if (savedSid >= 0) savedSid else null
-
-                if (!savedGenre.isNullOrBlank()) {
-                    currentProfile = BookAudioEngine.profileForGenre(savedGenre)
-                    tvStatus.text = "Resumed '${parsed.title}' (${parsed.totalChunks} paragraphs)."
-                } else {
-                    currentProfile = BookAudioEngine.detectGenreOffline(parsed)
-                    saveBookProgress()
-                    tvStatus.text = "Detected genre: ${currentProfile.genre} (offline)!"
-                }
-                refreshControls()
-            } catch (e: Exception) {
-                tvStatus.text = "Error: ${e.message ?: "Could not load book"}"
-                tvExcerpt.text = "Please choose a text-based EPUB or PDF file."
-            }
-        }
-    }
-
-    private fun togglePlayPause() {
-        if (currentBook == null) {
-            Toast.makeText(this, "Upload an EPUB or PDF first.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (BookAudioEngine.installedPackIds(this).isEmpty()) {
-            showVoicePacksDialog()
-            Toast.makeText(this, "Download an offline voice pack first.", Toast.LENGTH_LONG).show()
-            return
-        }
-
-        if (isPlaying) {
-            activePlaybackJob?.cancel()
-            mediaPlayer?.let {
-                try {
-                    if (it.isPlaying) {
-                        it.pause()
-                        isPausedMidChunk = true
-                    }
-                } catch (_: Exception) {
-                    stopAndResetAudio(resetPausedFlag = true)
-                }
-            }
-            isPlaying = false
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            tvStatus.text = "Paused"
-            refreshControls()
-            return
-        }
-
-        if (isPausedMidChunk && mediaPlayer != null) {
-            try {
-                applyPlaybackSpeed(mediaPlayer, playbackSpeed())
-                mediaPlayer?.start()
-                isPlaying = true
-                isPausedMidChunk = false
-                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                tvStatus.text = "Playing offline (${currentProfile.genre})"
-                refreshControls()
-                return
-            } catch (_: Exception) {
-                stopAndResetAudio(resetPausedFlag = true)
-            }
-        }
-
-        playCurrentChunk()
-    }
-
-    private fun playCurrentChunk() {
-        val book = currentBook ?: return
-        val chapter = book.chapters.getOrNull(chapterIndex) ?: return
-        val text = chapter.chunks.getOrNull(chunkIndex) ?: return
-        val packId = activePackId()
-
-        activePlaybackJob?.cancel()
-        isPlaying = true
-        isPausedMidChunk = false
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        refreshControls()
-        tvStatus.text = "Generating human voice offline…"
-
-        activePlaybackJob = uiScope.launch {
-            try {
-                val (audioFile, wasCached) = BookAudioEngine.synthesizeChunkOffline(
-                    this@MainActivity,
-                    text,
-                    currentProfile,
-                    packId,
-                    manualSpeakerId
-                )
-                if (!isPlaying) return@launch
-                startMediaPlayer(audioFile, wasCached, playbackSpeed())
-                prefetchNextChunk(packId)
-            } catch (e: Exception) {
-                isPlaying = false
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                tvStatus.text = "Offline voice error: ${e.message ?: "Synthesis failed"}"
-                refreshControls()
-            }
-        }
-    }
-
-    private fun startMediaPlayer(file: File, wasCached: Boolean, speed: Float) {
-        releasePlayer()
-        val mp = MediaPlayer().apply {
-            setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            setDataSource(file.absolutePath)
-            prepare()
-            applyPlaybackSpeed(this, speed)
-            setOnCompletionListener {
-                if (advanceIndex()) {
-                    saveBookProgress()
-                    playCurrentChunk()
-                } else {
-                    stopAndResetAudio(resetPausedFlag = true)
-                    tvStatus.text = "Finished reading book!"
-                    refreshControls()
-                }
-            }
-            setOnErrorListener { _, what, extra ->
-                stopAndResetAudio(resetPausedFlag = true)
-                tvStatus.text = "Playback error ($what/$extra)"
-                refreshControls()
-                true
-            }
-            start()
-        }
-        mediaPlayer = mp
-        tvStatus.text = if (wasCached) {
-            "Playing offline · Cached"
-        } else {
-            "Playing offline · ${currentProfile.genre}"
-        }
-    }
-
-    private fun prefetchNextChunk(packId: String) {
-        val book = currentBook ?: return
-        var nextCh = chapterIndex
-        var nextCk = chunkIndex + 1
-        if (nextCk >= book.chapters[nextCh].chunks.size) {
-            nextCh++
-            nextCk = 0
-        }
-        val nextText = book.chapters.getOrNull(nextCh)?.chunks?.getOrNull(nextCk) ?: return
-        prefetchJob?.cancel()
-        prefetchJob = uiScope.launch {
-            try {
-                BookAudioEngine.synthesizeChunkOffline(
-                    this@MainActivity,
-                    nextText,
-                    currentProfile,
-                    packId,
-                    manualSpeakerId
-                )
-            } catch (_: Exception) {
-                // Non-fatal prefetch miss
-            }
-        }
-    }
-
-    private fun advanceIndex(): Boolean {
-        val book = currentBook ?: return false
-        return if (chunkIndex + 1 < book.chapters[chapterIndex].chunks.size) {
-            chunkIndex++
-            true
-        } else if (chapterIndex + 1 < book.chapters.size) {
-            chapterIndex++
-            chunkIndex = 0
-            true
-        } else {
-            false
-        }
-    }
-
-    private fun moveChunk(delta: Int) {
-        val book = currentBook ?: return
-        var ch = chapterIndex
-        var ck = chunkIndex + delta
-        while (ck < 0 && ch > 0) {
-            ch--
-            ck += book.chapters[ch].chunks.size
-        }
-        while (ck >= book.chapters[ch].chunks.size && ch < book.chapters.lastIndex) {
-            ck -= book.chapters[ch].chunks.size
-            ch++
-        }
-        chapterIndex = ch.coerceIn(0, book.chapters.lastIndex)
-        chunkIndex = ck.coerceIn(0, book.chapters[chapterIndex].chunks.lastIndex)
-        saveBookProgress()
-        val resume = isPlaying
-        stopAndResetAudio(resetPausedFlag = true)
-        refreshControls()
-        if (resume) playCurrentChunk()
-    }
-
-    private fun cycleSpeed() {
-        val current = playbackSpeed()
-        val idx = speedSteps.indexOfFirst { kotlin.math.abs(it - current) < 0.02f }
-        val next = speedSteps[(idx + 1) % speedSteps.size]
-        prefs.edit().putFloat("speed", next).apply()
-        btnSpeed.text = formatSpeed(next)
-        applyPlaybackSpeed(mediaPlayer, next)
-    }
-
-    private fun applyPlaybackSpeed(player: MediaPlayer?, speed: Float) {
-        if (player == null) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            try {
-                player.playbackParams = PlaybackParams().setSpeed(speed.coerceIn(0.5f, 2.0f))
-            } catch (_: Exception) {}
-        }
-    }
-
-    private fun stopAndResetAudio(resetPausedFlag: Boolean) {
-        activePlaybackJob?.cancel()
-        prefetchJob?.cancel()
-        isPlaying = false
-        if (resetPausedFlag) isPausedMidChunk = false
-        releasePlayer()
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-    }
-
-    private fun releasePlayer() {
-        mediaPlayer?.let {
-            try { it.stop() } catch (_: Exception) {}
-            try { it.release() } catch (_: Exception) {}
-        }
-        mediaPlayer = null
-    }
-
-    private fun refreshControls() {
+    private fun renderState(s: ReaderUiState) {
         val installed = BookAudioEngine.installedPackIds(this)
-        val activePack = BookAudioEngine.voicePackById(activePackId())
+        val activePack = BookAudioEngine.voicePackById(s.activePackId)
 
-        if (installed.isEmpty()) {
-            tvPackStatus.text = "⚠ No offline voice pack downloaded yet — tap to download once"
+        // Banner
+        if (s.engineMode == EngineMode.INSTANT_SYSTEM) {
+            val inCount = s.systemVoices.count { it.accent == "Indian" }
+            val usCount = s.systemVoices.count { it.accent == "American" }
+            tvPackStatus.text = "✓ Instant Clear active · $inCount Indian & $usCount American voices ready (0-lag)"
+            tvPackStatus.setTextColor(okColor)
+        } else if (installed.isEmpty()) {
+            tvPackStatus.text = "⚠ No Kokoro pack downloaded — tap to download fast INT8 pack"
             tvPackStatus.setTextColor(accentColor)
         } else {
-            tvPackStatus.text = "✓ Offline pack ready: ${activePack.name} (tap to manage)"
+            val tag = if (activePack.isFastInt8) "FAST INT8" else "Studio FP32"
+            tvPackStatus.text = "✓ Kokoro $tag ready: ${activePack.name} (tap to manage)"
             tvPackStatus.setTextColor(okColor)
         }
 
-        val effectiveSid = manualSpeakerId ?: if (activePack.isMultilingual) {
-            currentProfile.multiSpeakerId
-        } else {
-            currentProfile.enSpeakerId
+        // Engine pills
+        val instantActive = s.engineMode == EngineMode.INSTANT_SYSTEM
+        btnEngineInstant.background = roundedRect(
+            if (instantActive) accentColor else cardElevated,
+            dp(10),
+            if (instantActive) Color.TRANSPARENT else cardBorderColor
+        )
+        btnEngineInstant.setTextColor(if (instantActive) accentDarkColor else textPrimary)
+
+        btnEngineKokoro.background = roundedRect(
+            if (!instantActive) accentColor else cardElevated,
+            dp(10),
+            if (!instantActive) Color.TRANSPARENT else cardBorderColor
+        )
+        btnEngineKokoro.setTextColor(if (!instantActive) accentDarkColor else textPrimary)
+
+        // Accent pills
+        for ((pref, chip) in accentChips) {
+            val active = s.accentPreference == pref
+            chip.background = roundedRect(
+                if (active) okColor else cardElevated,
+                dp(10),
+                if (active) Color.TRANSPARENT else cardBorderColor
+            )
+            chip.setTextColor(if (active) accentDarkColor else textPrimary)
         }
-        val voiceLabel = BookAudioEngine.voiceLabelFor(activePack, effectiveSid)
 
-        btnPlayPause.text = if (isPlaying) "⏸" else "▶"
-        tvGenreBadge.text = "Genre: ${currentProfile.genre}"
-        tvVoiceDesc.text = "Voice: $voiceLabel\nStyle: ${currentProfile.toneDescription}"
+        tvGenreBadge.text = "Genre: ${s.currentProfile.genre}  ▾"
+        tvVoiceBadge.text = "Voice: ${s.activeVoiceLabel}  ▾"
+        tvVoiceDesc.text = "Style: ${s.currentProfile.toneDescription}"
+        tvStatus.text = s.statusText
+        btnPlayPause.text = if (s.isPlaying) "⏸" else "▶"
+        btnSpeed.text = formatSpeed(s.speed)
 
-        val book = currentBook
+        val book = s.book
         if (book == null) {
             tvBookTitle.text = "No book loaded yet"
             btnChapter.text = "Chapter: —"
@@ -656,93 +561,346 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val chapter = book.chapters[chapterIndex]
+        val chapter = book.chapters.getOrNull(s.chapterIndex) ?: return
         tvBookTitle.text = book.title
-        btnChapter.text = "Chapter ${chapterIndex + 1}/${book.chapters.size}: ${chapter.title}  ▾"
-        tvExcerpt.text = chapter.chunks.getOrNull(chunkIndex).orEmpty()
-        tvChunkCounter.text = "${chunkIndex + 1} / ${chapter.chunks.size}"
-        seekBar.isEnabled = true
-        seekBar.max = (chapter.chunks.size - 1).coerceAtLeast(0)
-        seekBar.progress = chunkIndex
+        btnChapter.text = "Chapter ${s.chapterIndex + 1}/${book.chapters.size}: ${chapter.title}  ▾"
+
+        if (book.id != lastRenderedBookId || s.chapterIndex != lastRenderedChapter || s.chunkIndex != lastRenderedChunk) {
+            lastRenderedBookId = book.id
+            lastRenderedChapter = s.chapterIndex
+            lastRenderedChunk = s.chunkIndex
+            tvExcerpt.text = chapter.chunks.getOrNull(s.chunkIndex).orEmpty()
+        }
+
+        if (!userIsSeeking) {
+            tvChunkCounter.text = "${s.chunkIndex + 1} / ${chapter.chunks.size}"
+            seekBar.isEnabled = true
+            seekBar.max = (chapter.chunks.size - 1).coerceAtLeast(0)
+            seekBar.progress = s.chunkIndex
+        }
+    }
+
+    private fun loadBookFromUri(uri: Uri) {
+        PlaybackController.sendAction(this, PlaybackController.ACTION_PAUSE)
+        tvStatus.text = "Reading book file offline…"
+        tvExcerpt.text = "Extracting clean chapters and sentences…"
+
+        uiScope.launch {
+            try {
+                val parsed = BookAudioEngine.parseBook(this@MainActivity, uri)
+                PlaybackController.setBook(this@MainActivity, parsed)
+                Toast.makeText(
+                    this@MainActivity,
+                    "Loaded '${parsed.title}' (${parsed.chapters.size} chapters)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } catch (e: Exception) {
+                tvStatus.text = "Error: ${e.message ?: "Could not load book"}"
+                tvExcerpt.text = "Please choose a text-based EPUB or PDF file."
+            }
+        }
+    }
+
+    private fun cycleSpeed() {
+        val current = PlaybackController.state.value.speed
+        val idx = speedSteps.indexOfFirst { kotlin.math.abs(it - current) < 0.02f }
+        val next = speedSteps[(idx + 1) % speedSteps.size]
+        PlaybackController.setSpeed(this, next)
     }
 
     private fun showChapterDialog() {
-        val book = currentBook ?: return
+        val s = PlaybackController.state.value
+        val book = s.book ?: return
         val titles = book.chapters.mapIndexed { i, ch -> "${i + 1}. ${ch.title} (${ch.chunks.size})" }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("Jump to Chapter")
-            .setSingleChoiceItems(titles, chapterIndex) { dialog, which ->
-                chapterIndex = which
-                chunkIndex = 0
-                saveBookProgress()
-                val resume = isPlaying
-                stopAndResetAudio(resetPausedFlag = true)
-                refreshControls()
-                if (resume) playCurrentChunk()
+            .setSingleChoiceItems(titles, s.chapterIndex) { dialog, which ->
+                PlaybackController.jumpToChapter(this, which)
                 dialog.dismiss()
-            }
-            .show()
-    }
-
-    private fun showGenreOrVoiceDialog() {
-        val options = arrayOf(
-            "Pick Genre (auto-matches narrator voice)",
-            "Pick Specific Voice Manually"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("Voice Selection")
-            .setItems(options) { _, which ->
-                if (which == 0) showGenreDialog() else showManualVoiceDialog()
             }
             .show()
     }
 
     private fun showGenreDialog() {
+        val s = PlaybackController.state.value
         val profiles = BookAudioEngine.genreProfiles
         val labels = profiles.map { "${it.genre} — ${it.toneDescription}" }.toTypedArray()
-        val selected = profiles.indexOfFirst { it.genre == currentProfile.genre }.coerceAtLeast(0)
+        val selected = profiles.indexOfFirst { it.genre == s.currentProfile.genre }.coerceAtLeast(0)
 
         AlertDialog.Builder(this)
-            .setTitle("Select Genre (Auto Voice)")
+            .setTitle("Select Genre (Auto Narrator)")
             .setSingleChoiceItems(labels, selected) { dialog, which ->
-                currentProfile = profiles[which]
-                manualSpeakerId = null
-                saveBookProgress()
-                val resume = isPlaying
-                stopAndResetAudio(resetPausedFlag = true)
-                refreshControls()
-                if (resume) playCurrentChunk()
+                // Selects instantaneously without waiting!
+                PlaybackController.setGenre(this, profiles[which])
                 dialog.dismiss()
             }
             .show()
     }
 
+    /**
+     * Instant, named voice picker with accent filter tabs (All / Indian / American / British / Other).
+     * Never shows "Speaker #1", and selecting a voice updates in real time with zero blocking wait.
+     */
     private fun showManualVoiceDialog() {
-        val activePack = BookAudioEngine.voicePackById(activePackId())
-        val labels: Array<String>
-        val sids: List<Int>
-        if (!activePack.isMultilingual) {
-            labels = BookAudioEngine.englishVoices.map { "${it.name} — ${it.styleHint}" }.toTypedArray()
-            sids = BookAudioEngine.englishVoices.map { it.sid }
-        } else {
-            sids = (0..52).toList()
-            labels = sids.map { "Speaker #$it" }.toTypedArray()
-        }
-        val currentSid = manualSpeakerId ?: if (activePack.isMultilingual) currentProfile.multiSpeakerId else currentProfile.enSpeakerId
-        val selectedIdx = sids.indexOf(currentSid).coerceAtLeast(0)
+        val s = PlaybackController.state.value
+        val isKokoro = s.engineMode == EngineMode.KOKORO
+        val activePack = BookAudioEngine.voicePackById(s.activePackId)
 
-        AlertDialog.Builder(this)
-            .setTitle("Pick Kokoro Voice")
-            .setSingleChoiceItems(labels, selectedIdx) { dialog, which ->
-                manualSpeakerId = sids[which]
-                saveBookProgress()
-                val resume = isPlaying
-                stopAndResetAudio(resetPausedFlag = true)
-                refreshControls()
-                if (resume) playCurrentChunk()
-                dialog.dismiss()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(6))
+        }
+
+        val subtitle = TextView(this).apply {
+            text = if (isKokoro) {
+                "Tap any voice to select instantly (${activePack.name})."
+            } else {
+                "Tap any voice to select instantly (0-lag built-in clear voices)."
             }
-            .show()
+            setTextColor(textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        root.addView(subtitle)
+        root.addView(spacer(8))
+
+        val filterScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val filterRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        filterScroll.addView(filterRow)
+        root.addView(filterScroll)
+        root.addView(spacer(6))
+
+        val hintText = TextView(this).apply {
+            setTextColor(accentColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            visibility = View.GONE
+            setPadding(dp(4), dp(4), dp(4), dp(6))
+        }
+        root.addView(hintText)
+
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val listScroll = ScrollView(this).apply {
+            addView(listContainer)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(360))
+        }
+        root.addView(listScroll)
+
+        var dialog: AlertDialog? = null
+        val filters = if (isKokoro && activePack.isMultilingual) {
+            listOf("All", "Indian", "American", "British", "Other")
+        } else {
+            listOf("All", "Indian", "American", "British")
+        }
+
+        val filterChips = mutableMapOf<String, TextView>()
+        val defaultFilter = when (s.accentPreference) {
+            AccentPreference.INDIAN -> "Indian"
+            AccentPreference.AMERICAN -> "American"
+            AccentPreference.BRITISH -> "British"
+            AccentPreference.AUTO -> "All"
+        }
+
+        val currentKokoroSid = if (isKokoro) {
+            BookAudioEngine.resolveKokoroSpeakerId(activePack, s.currentProfile, s.accentPreference, s.manualKokoroSid)
+        } else -1
+        val currentSysId = if (!isKokoro) {
+            BookAudioEngine.pickSystemVoiceForProfile(
+                s.systemVoices, s.currentProfile, s.accentPreference, s.manualSystemVoiceId
+            )?.voiceId
+        } else null
+
+        fun renderList(filter: String) {
+            for ((name, tv) in filterChips) {
+                val active = name == filter
+                tv.background = roundedRect(
+                    if (active) accentColor else cardElevated,
+                    dp(12),
+                    if (active) Color.TRANSPARENT else cardBorderColor
+                )
+                tv.setTextColor(if (active) accentDarkColor else textPrimary)
+            }
+
+            listContainer.removeAllViews()
+            hintText.visibility = View.GONE
+
+            if (isKokoro) {
+                if (filter == "Indian" && activePack.isMultilingual) {
+                    hintText.text = "Tip: Kokoro's 4 Indian voices are trained for Hindi/Hinglish. For crystal-clear Indian English on English books, switch to 'Instant Clear'!"
+                    hintText.visibility = View.VISIBLE
+                } else if (filter == "Indian" && !activePack.isMultilingual) {
+                    hintText.text = "The English-only Kokoro pack has American & British voices. Switch to 'Instant Clear' or download the Multilingual pack for Indian voices."
+                    hintText.visibility = View.VISIBLE
+                }
+
+                val voices = BookAudioEngine.kokoroVoicesForPack(activePack).filter {
+                    filter == "All" || it.accentGroup.equals(filter, ignoreCase = true)
+                }
+
+                if (voices.isEmpty()) {
+                    listContainer.addView(emptyVoiceHint("No voices in this filter for the current pack."))
+                    return
+                }
+
+                for (voice in voices) {
+                    val isSelected = voice.sid == currentKokoroSid
+                    listContainer.addView(
+                        buildVoiceRow(
+                            title = voice.displayName,
+                            meta = "${voice.accent} · ${voice.gender}  (${voice.rawId})",
+                            desc = voice.styleHint,
+                            isSelected = isSelected
+                        ) {
+                            // Instant selection — zero wait, closes dialog right away!
+                            PlaybackController.setManualKokoroVoice(this, voice.sid)
+                            Toast.makeText(this, "Selected ${voice.shortLabel}", Toast.LENGTH_SHORT).show()
+                            dialog?.dismiss()
+                        }
+                    )
+                    listContainer.addView(spacer(6))
+                }
+            } else {
+                val voices = s.systemVoices.filter {
+                    when (filter) {
+                        "All" -> true
+                        "Indian" -> it.accent.startsWith("Indian")
+                        else -> it.accent.equals(filter, ignoreCase = true)
+                    }
+                }
+
+                if (voices.isEmpty()) {
+                    listContainer.addView(
+                        emptyVoiceHint("No $filter voice installed yet on this phone. Tap 'Phone Voice Settings' below to download free offline Indian/US HD voices.")
+                    )
+                    return
+                }
+
+                for (voice in voices) {
+                    val isSelected = voice.voiceId == currentSysId
+                    val netTag = if (voice.isNetworkRequired) "Online" else "Offline"
+                    listContainer.addView(
+                        buildVoiceRow(
+                            title = voice.displayName,
+                            meta = "${voice.accent} · ${voice.gender} · ${voice.qualityLabel} · $netTag",
+                            desc = "Instant 0-lag playback (${voice.localeTag})",
+                            isSelected = isSelected
+                        ) {
+                            PlaybackController.setManualSystemVoice(this, voice)
+                            Toast.makeText(this, "Selected ${voice.shortLabel}", Toast.LENGTH_SHORT).show()
+                            dialog?.dismiss()
+                        }
+                    )
+                    listContainer.addView(spacer(6))
+                }
+            }
+        }
+
+        for (f in filters) {
+            val chip = TextView(this).apply {
+                text = f
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setOnClickListener { renderList(f) }
+            }
+            filterChips[f] = chip
+            filterRow.addView(chip)
+            filterRow.addView(hSpacer(6))
+        }
+
+        renderList(if (defaultFilter in filters) defaultFilter else "All")
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(if (isKokoro) "Pick Kokoro AI Voice" else "Pick Clear Voice (0-lag)")
+            .setView(root)
+            .setNegativeButton("Close", null)
+
+        if (!isKokoro) {
+            builder.setNeutralButton("Phone Voice Settings") { _, _ ->
+                openSystemTtsSettings()
+            }
+        } else {
+            builder.setNeutralButton("Switch to Instant Clear") { _, _ ->
+                PlaybackController.setEngineMode(this, EngineMode.INSTANT_SYSTEM)
+            }
+        }
+
+        dialog = builder.create()
+        dialog?.show()
+    }
+
+    private fun buildVoiceRow(
+        title: String,
+        meta: String,
+        desc: String,
+        isSelected: Boolean,
+        onClick: () -> Unit
+    ): View {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedRect(
+                if (isSelected) Color.parseColor("#2B261B") else cardElevated,
+                dp(12),
+                if (isSelected) accentColor else cardBorderColor
+            )
+            setOnClickListener { onClick() }
+
+            val col = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            col.addView(TextView(context).apply {
+                text = if (isSelected) "✓  $title" else title
+                setTextColor(if (isSelected) accentColor else textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            })
+            col.addView(TextView(context).apply {
+                text = meta
+                setTextColor(okColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            })
+            col.addView(TextView(context).apply {
+                text = desc
+                setTextColor(textSecondary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            })
+            addView(col)
+
+            addView(TextView(context).apply {
+                text = if (isSelected) "Active" else "Select"
+                setTextColor(if (isSelected) accentDarkColor else textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = roundedRect(
+                    if (isSelected) accentColor else cardColor,
+                    dp(10),
+                    if (isSelected) Color.TRANSPARENT else cardBorderColor
+                )
+            })
+        }
+    }
+
+    private fun emptyVoiceHint(message: String): TextView = TextView(this).apply {
+        text = message
+        setTextColor(textSecondary)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        setPadding(dp(10), dp(18), dp(10), dp(18))
+    }
+
+    private fun openSystemTtsSettings() {
+        try {
+            startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+        } catch (_: Exception) {
+            Toast.makeText(
+                this,
+                "Open Android Settings → System → Languages → Text-to-speech to add HD voices.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun showVoicePacksDialog() {
@@ -753,11 +911,11 @@ class MainActivity : AppCompatActivity() {
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(8))
+            setPadding(dp(16), dp(12), dp(16), dp(8))
         }
 
         container.addView(TextView(this).apply {
-            text = "Internet is only used here to download a voice pack once. After downloading, Lumina works 100% offline."
+            text = "FAST INT8 packs are ~2–3x smaller and much faster on phones! Internet is only used once during download."
             setTextColor(textSecondary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
         })
@@ -774,12 +932,17 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         val dialogButtons = mutableListOf<Button>()
-
         var dialog: AlertDialog? = null
 
-        for (pack in BookAudioEngine.voicePacks) {
+        val currentActivePackId = PlaybackController.state.value.activePackId
+        val packsToShow = BookAudioEngine.voicePacks.filter { pack ->
+            !pack.isLegacy || BookAudioEngine.isPackInstalled(this, pack.id)
+        }
+
+        for (pack in packsToShow) {
             val installed = BookAudioEngine.isPackInstalled(this, pack.id)
-            val isActive = installed && activePackId() == pack.id
+            val isActive = installed && currentActivePackId == pack.id &&
+                PlaybackController.state.value.engineMode == EngineMode.KOKORO
 
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -789,7 +952,7 @@ class MainActivity : AppCompatActivity() {
             card.addView(TextView(this).apply {
                 text = "${pack.name} (${pack.approxSizeLabel})"
                 setTextColor(textPrimary)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             })
             card.addView(TextView(this).apply {
@@ -799,9 +962,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(4), 0, dp(8))
             })
 
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
             if (installed) {
                 val useBtn = Button(this).apply {
@@ -809,9 +970,8 @@ class MainActivity : AppCompatActivity() {
                     isAllCaps = false
                     isEnabled = !isActive
                     setOnClickListener {
-                        prefs.edit().putString("active_pack_id", pack.id).apply()
-                        manualSpeakerId = null
-                        refreshControls()
+                        PlaybackController.setActivePack(this@MainActivity, pack.id)
+                        Toast.makeText(this@MainActivity, "Using ${pack.name}", Toast.LENGTH_SHORT).show()
                         dialog?.dismiss()
                     }
                 }
@@ -820,9 +980,14 @@ class MainActivity : AppCompatActivity() {
                     isAllCaps = false
                     setOnClickListener {
                         uiScope.launch {
-                            stopAndResetAudio(resetPausedFlag = true)
+                            PlaybackController.sendAction(this@MainActivity, PlaybackController.ACTION_PAUSE)
                             BookAudioEngine.deletePack(this@MainActivity, pack.id)
-                            refreshControls()
+                            val fallback = BookAudioEngine.bestInstalledPackId(this@MainActivity, null)
+                            if (fallback != null) {
+                                PlaybackController.setActivePack(this@MainActivity, fallback)
+                            } else {
+                                PlaybackController.setEngineMode(this@MainActivity, EngineMode.INSTANT_SYSTEM)
+                            }
                             dialog?.dismiss()
                             Toast.makeText(this@MainActivity, "Deleted ${pack.name}", Toast.LENGTH_SHORT).show()
                         }
@@ -854,10 +1019,7 @@ class MainActivity : AppCompatActivity() {
                                         progressBar.progress = pct
                                     }
                                 }
-                                prefs.edit().putString("active_pack_id", pack.id).apply()
-                                manualSpeakerId = null
-                                tvStatus.text = "Installed ${pack.name}! Ready for offline reading."
-                                refreshControls()
+                                PlaybackController.setActivePack(this@MainActivity, pack.id)
                                 Toast.makeText(this@MainActivity, "${pack.name} installed!", Toast.LENGTH_LONG).show()
                                 dialog?.dismiss()
                             } catch (e: Exception) {
@@ -886,23 +1048,13 @@ class MainActivity : AppCompatActivity() {
         dialog = AlertDialog.Builder(this)
             .setTitle("Offline Voice Packs")
             .setView(scroll)
-            .setNeutralButton("Clear Audio Cache") { _, _ ->
+            .setNeutralButton("Clear Cache") { _, _ ->
                 val count = BookAudioEngine.clearCache(this)
                 Toast.makeText(this, "Cleared $count cached WAV clips", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Close", null)
             .create()
         dialog?.show()
-    }
-
-    private fun saveBookProgress() {
-        val book = currentBook ?: return
-        prefs.edit()
-            .putInt("book_${book.id}_chapter", chapterIndex)
-            .putInt("book_${book.id}_chunk", chunkIndex)
-            .putString("book_${book.id}_genre", currentProfile.genre)
-            .putInt("book_${book.id}_sid", manualSpeakerId ?: -1)
-            .apply()
     }
 
     private fun formatSpeed(speed: Float): String {
